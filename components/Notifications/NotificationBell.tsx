@@ -193,7 +193,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ userId }) =>
 
       {/* Dropdown de Notificações */}
       {isOpen && (
-        <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 bg-white rounded-2xl shadow-2xl border border-gray-200/80 z-[70] overflow-hidden animate-in fade-in slide-in-from-top-2 duration-150">
+        <div className="absolute right-0 top-full mt-2 w-[calc(100vw-1.5rem)] max-w-[360px] sm:w-96 sm:max-w-none bg-white rounded-2xl shadow-2xl border border-gray-200/80 z-[70] overflow-hidden animate-in fade-in slide-in-from-top-2 duration-150">
           {/* Header */}
           <div className="p-3.5 border-b border-gray-100 bg-gray-50/70 flex items-center justify-between">
             <div className="flex items-center gap-2">

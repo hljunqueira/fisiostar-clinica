@@ -199,7 +199,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
                     {/* Professional Info if available (Read-Only, Managed by Admin) */}
                     {professional && (
-                        <div className="grid grid-cols-2 gap-3 bg-gray-50 p-3.5 rounded-xl border border-gray-200">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-gray-50 p-3.5 rounded-xl border border-gray-200">
                             <div>
                                 <label className="block text-xs font-bold text-gray-500 uppercase mb-1 flex items-center justify-between">
                                     <span>CRF / Registro</span>

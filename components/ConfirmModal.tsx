@@ -48,7 +48,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
                 onClick={onClose}
             />
 
-            <div className="bg-white rounded-xl shadow-2xl w-full max-w-sm relative z-10 animate-fade-in overflow-hidden transform transition-all scale-100">
+            <div className="bg-white rounded-xl shadow-2xl w-full max-w-sm max-h-[90vh] overflow-y-auto relative z-10 animate-fade-in transform transition-all scale-100">
                 <div className="p-6 text-center">
                     <div className={`mx-auto flex h-16 w-16 items-center justify-center rounded-full mb-6 ${variantStyles.icon}`}>
                         <AlertTriangle className="h-8 w-8" />

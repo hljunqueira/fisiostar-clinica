@@ -208,7 +208,7 @@ export interface ScheduleViewConfig {
   enableDragAndDrop: boolean;
   limitSlotByDuration: boolean;
   showProfessionalName: boolean;
-  days: ScheduleDayConfig[];
+  days?: ScheduleDayConfig[];
 }
 
 export interface Holiday {
@@ -252,10 +252,18 @@ export interface Agreement {
   updatedAt?: string;
 }
 
+export interface PlanModalityQuota {
+  modality: string;
+  totalSessions: number;
+  remainingSessions: number;
+  allocatedValue?: number;
+}
+
 export interface PlanTemplate {
   id: string;
   name: string;
   specialtyId?: string; // Vinculo com especialidade
+  unitId?: string | null; // NULL = Todas as Unidades; preenchido = exclusivo da unidade
   sessions: number;
   price: number;
   description?: string;
@@ -265,6 +273,7 @@ export interface PlanTemplate {
   financialLaunchType?: 'total' | 'per_session';
   commissionType?: 'none' | 'percentage' | 'fixed';
   commissionValue?: number;
+  modalityQuotas?: PlanModalityQuota[] | null;
 }
 
 export interface Professional {
@@ -284,7 +293,7 @@ export interface Professional {
   bankAgency?: string;
   bankAccount?: string;
   roles?: string[]; // Ex: ['professional', 'secretary']
-  contractType?: 'pj' | 'clt' | 'partnership' | 'socio';
+  contractType?: 'pj' | 'clt' | 'partnership' | 'socio' | 'resource';
   baseSalary?: number;
   clinicFeeType?: 'none' | 'percentage' | 'fixed';
   clinicFeeValue?: number;
@@ -330,15 +339,28 @@ export interface EmployeeAdvance {
   createdAt?: string;
 }
 
+export interface PlanPaymentEntry {
+  id: string;
+  date: string;
+  amount: number;
+  paymentMethod: string;
+  notes?: string;
+}
+
 export interface Plan {
+  id?: string;
   name: string;
   totalSessions: number;
   remainingSessions: number;
-  expiresAt: string;
+  expiresAt?: string;
   totalPaid?: number;
-  paymentStatus?: 'pending' | 'paid' | 'cancelled';
+  amountPaid?: number;
+  paymentHistory?: PlanPaymentEntry[];
+  paymentStatus?: 'pending' | 'partial' | 'paid' | 'cancelled';
   paymentDate?: string;
   paymentMethod?: string;
+  professionalId?: string;
+  modalityQuotas?: PlanModalityQuota[] | null;
 }
 
 export interface Patient {
@@ -347,7 +369,7 @@ export interface Patient {
   unitId: UnitId;
   phone: string;
   status: 'Active' | 'Inactive';
-  plan: Plan;
+  plan?: Plan;
   photoUrl?: string; // Foto de perfil
   facialDescriptor?: string; // Biometria facial / descriptor
   lastVisit?: string;
@@ -700,4 +722,30 @@ export interface ChatMessage {
   createdAt: string;
   patientName?: string;
   status?: 'sending' | 'sent' | 'error';
+}
+
+// --- Atestados, Laudos & Anexos do Paciente ---
+export type PatientDocumentCategory =
+  | 'aptidao_fisica'
+  | 'afastamento_doenca'
+  | 'pos_cirurgia'
+  | 'laudo_exame'
+  | 'outro';
+
+export interface PatientDocument {
+  id: string;
+  patientId: string;
+  category: PatientDocumentCategory;
+  title: string;
+  notes?: string;
+  documentDate: string; // YYYY-MM-DD
+  validUntil?: string;  // YYYY-MM-DD
+  daysOff?: number;
+  filePath: string;
+  fileUrl?: string;
+  fileName: string;
+  fileType?: string;
+  fileSize?: number;
+  uploadedBy?: string;
+  createdAt: string;
 }

@@ -1,11 +1,19 @@
 import { supabase } from '../lib/supabase';
 import type {
     Unit, Professional, Patient, Session, Specialty,
-    PlanTemplate, Announcement, SystemUser, SessionStatus,
+    PlanTemplate, PlanModalityQuota, Announcement, SystemUser, SessionStatus,
     DaySchedule, Holiday, PermissionKey, AuditLogItem, AuditCategory,
     Agreement, PatientEvaluation, PatientEvolution, PatientEvolutionAudit,
-    ContractTemplate, PatientContract, ClinicalTemplate, PainPoint
+    ContractTemplate, PatientContract, ClinicalTemplate, PainPoint,
+    PatientDocument, PatientDocumentCategory
 } from '../types';
+import {
+    isDummyParticularPlan,
+    normalizeModalityName,
+    findMatchingModalityQuotaIndex
+} from '../utils/financialCalculations';
+
+export { normalizeModalityName, findMatchingModalityQuotaIndex };
 
 export interface SystemNotification {
     id: string;
@@ -87,9 +95,9 @@ export const unitsApi = {
             isActive: unit.is_active,
             operatingHours: unit.unit_operating_hours?.map((oh: any) => ({
                 day: oh.day,
-                isOpen: oh.is_open,
-                start: oh.start_time,
-                end: oh.end_time
+                isOpen: Boolean(oh.is_open),
+                start: oh.start_time ? String(oh.start_time).substring(0, 5) : '08:00',
+                end: oh.end_time ? String(oh.end_time).substring(0, 5) : '18:00'
             })) || [],
             holidays: unit.unit_holidays?.map((h: any) => ({
                 id: h.id,
@@ -115,15 +123,19 @@ export const unitsApi = {
 
         // Insert operating hours if provided
         if (unit.operatingHours && unit.operatingHours.length > 0) {
-            await supabase.from('unit_operating_hours').insert(
+            const { error: ohError } = await supabase.from('unit_operating_hours').insert(
                 unit.operatingHours.map(oh => ({
                     unit_id: data.id,
                     day: oh.day,
-                    is_open: oh.isOpen,
-                    start_time: oh.start,
-                    end_time: oh.end
+                    is_open: Boolean(oh.isOpen),
+                    start_time: oh.start && oh.start.trim() ? oh.start.substring(0, 5) : '08:00',
+                    end_time: oh.end && oh.end.trim() ? oh.end.substring(0, 5) : '18:00'
                 }))
             );
+            if (ohError) {
+                console.error('Error inserting operating hours:', ohError);
+                throw ohError;
+            }
         }
 
         return this.getById(data.id);
@@ -142,25 +154,30 @@ export const unitsApi = {
     },
 
     async update(id: string, updates: Partial<Unit>): Promise<Unit> {
-        const { error } = await supabase
-            .from('units')
-            .update({
-                name: updates.name,
-                city: updates.city,
-                has_pool: updates.hasPool,
-                is_active: updates.isActive
-            })
-            .eq('id', id);
+        const fieldsToUpdate: any = {};
+        if (updates.name !== undefined) fieldsToUpdate.name = updates.name;
+        if (updates.city !== undefined) fieldsToUpdate.city = updates.city;
+        if (updates.hasPool !== undefined) fieldsToUpdate.has_pool = updates.hasPool;
+        if (updates.isActive !== undefined) fieldsToUpdate.is_active = updates.isActive;
 
-        if (error) throw error;
+        if (Object.keys(fieldsToUpdate).length > 0) {
+            const { error } = await supabase
+                .from('units')
+                .update(fieldsToUpdate)
+                .eq('id', id);
+
+            if (error) throw error;
+        }
 
         // Update operating hours: delete old and insert new
         if (updates.operatingHours) {
             // Delete existing operating hours
-            await supabase
+            const { error: delOhError } = await supabase
                 .from('unit_operating_hours')
                 .delete()
                 .eq('unit_id', id);
+
+            if (delOhError) console.error('Error deleting old operating hours:', delOhError);
 
             // Insert new operating hours
             if (updates.operatingHours.length > 0) {
@@ -170,22 +187,27 @@ export const unitsApi = {
                         updates.operatingHours.map(oh => ({
                             unit_id: id,
                             day: oh.day,
-                            is_open: oh.isOpen,
-                            start_time: oh.start,
-                            end_time: oh.end
+                            is_open: Boolean(oh.isOpen),
+                            start_time: oh.start && oh.start.trim() ? oh.start.substring(0, 5) : '08:00',
+                            end_time: oh.end && oh.end.trim() ? oh.end.substring(0, 5) : '18:00'
                         }))
                     );
-                if (ohError) console.error('Error updating operating hours:', ohError);
+                if (ohError) {
+                    console.error('Error updating operating hours:', ohError);
+                    throw ohError;
+                }
             }
         }
 
         // Update holidays: delete old and insert new
         if (updates.holidays) {
             // Delete existing holidays
-            await supabase
+            const { error: delHError } = await supabase
                 .from('unit_holidays')
                 .delete()
                 .eq('unit_id', id);
+
+            if (delHError) console.error('Error deleting old holidays:', delHError);
 
             // Insert new holidays
             if (updates.holidays.length > 0) {
@@ -198,7 +220,10 @@ export const unitsApi = {
                             name: h.name
                         }))
                     );
-                if (hError) console.error('Error updating holidays:', hError);
+                if (hError) {
+                    console.error('Error updating holidays:', hError);
+                    throw hError;
+                }
             }
         }
 
@@ -473,16 +498,29 @@ const mapPatientFromDb = (p: any): Patient => ({
     homeCareInstructions: p.home_care_instructions || undefined,
     referralSource: p.referral_source || undefined,
     referralDoctor: p.referral_doctor || undefined,
-    plan: p.patient_plans?.[0] ? {
-        name: p.patient_plans[0].name,
-        totalSessions: p.patient_plans[0].total_sessions,
-        remainingSessions: p.patient_plans[0].remaining_sessions,
-        expiresAt: p.patient_plans[0].expires_at,
-        totalPaid: p.patient_plans[0].total_paid,
-        paymentStatus: p.patient_plans[0].payment_status,
-        paymentDate: p.patient_plans[0].payment_date,
-        paymentMethod: p.patient_plans[0].payment_method
-    } : undefined
+    plan: (() => {
+        const sortedPlans = (p.patient_plans || []).slice().sort((a: any, b: any) => 
+            new Date(b.created_at || b.payment_date || 0).getTime() - new Date(a.created_at || a.payment_date || 0).getTime()
+        );
+        const plan = sortedPlans[0];
+        return plan ? {
+            id: plan.id,
+            name: plan.name,
+            totalSessions: plan.total_sessions,
+            remainingSessions: plan.remaining_sessions,
+            expiresAt: plan.expires_at,
+            totalPaid: plan.total_paid,
+            amountPaid: plan.amount_paid !== undefined && plan.amount_paid !== null
+                ? Number(plan.amount_paid)
+                : (plan.payment_status === 'paid' ? Number(plan.total_paid || 0) : 0),
+            paymentHistory: Array.isArray(plan.payment_history) ? plan.payment_history : [],
+            paymentStatus: plan.payment_status,
+            paymentDate: plan.payment_date,
+            paymentMethod: plan.payment_method,
+            professionalId: plan.professional_id || undefined,
+            modalityQuotas: Array.isArray(plan.modality_quotas) ? plan.modality_quotas : undefined
+        } : undefined;
+    })()
 });
 
 export const patientsApi = {
@@ -490,6 +528,26 @@ export const patientsApi = {
         let query = supabase
             .from('patients')
             .select('*, patient_plans(*)')
+            .order('name', { ascending: true });
+
+        if (unitId && unitId !== 'ALL') {
+            query = query.eq('unit_id', unitId);
+        }
+
+        const { data: patients, error } = await query;
+
+        if (error) throw error;
+
+        return (patients || []).map(mapPatientFromDb);
+    },
+
+    /**
+     * Consulta leve de pacientes para Agenda e Combobox (omite facial_descriptor, photo_url e campos extensos).
+     */
+    async getLightList(unitId?: string): Promise<Patient[]> {
+        let query = supabase
+            .from('patients')
+            .select('id, name, unit_id, phone, landline_phone, cpf, birth_date, status, agreement_id, guardian_phone, guardian_cpf, patient_plans(id, name, total_sessions, remaining_sessions, expires_at, created_at, modality_quotas)')
             .order('name', { ascending: true });
 
         if (unitId && unitId !== 'ALL') {
@@ -560,8 +618,8 @@ export const patientsApi = {
 
         if (error) throw error;
 
-        // Create patient plan if provided
-        if (patient.plan) {
+        // Create patient plan only if it is a real plan (ignore empty 'Particular / Avulso' placeholders)
+        if (patient.plan && !isDummyParticularPlan(patient.plan)) {
             const { error: planError } = await supabase.from('patient_plans').insert({
                 patient_id: data.id,
                 name: patient.plan.name,
@@ -571,7 +629,8 @@ export const patientsApi = {
                 total_paid: patient.plan.totalPaid || 0,
                 payment_status: patient.plan.paymentStatus || 'pending',
                 payment_date: patient.plan.paymentDate || null,
-                payment_method: patient.plan.paymentMethod || null
+                payment_method: patient.plan.paymentMethod || null,
+                modality_quotas: patient.plan.modalityQuotas && patient.plan.modalityQuotas.length > 0 ? patient.plan.modalityQuotas : null
             });
 
             if (planError) {
@@ -651,12 +710,13 @@ export const patientsApi = {
             if (error) throw error;
         }
 
-        // Update plan if provided
-        if (updates.plan) {
+        // Update plan if provided (ignore empty 'Particular / Avulso' placeholders)
+        if (updates.plan && !isDummyParticularPlan(updates.plan)) {
             const { data: existingPlans } = await supabase
                 .from('patient_plans')
                 .select('id')
                 .eq('patient_id', id)
+                .order('created_at', { ascending: false })
                 .limit(1);
 
             const existingPlan = existingPlans && existingPlans.length > 0 ? existingPlans[0] : null;
@@ -672,7 +732,8 @@ export const patientsApi = {
                         total_paid: updates.plan.totalPaid || 0,
                         payment_status: updates.plan.paymentStatus || 'pending',
                         payment_date: updates.plan.paymentDate || null,
-                        payment_method: updates.plan.paymentMethod || null
+                        payment_method: updates.plan.paymentMethod || null,
+                        ...(updates.plan.modalityQuotas !== undefined ? { modality_quotas: updates.plan.modalityQuotas && updates.plan.modalityQuotas.length > 0 ? updates.plan.modalityQuotas : null } : {})
                     })
                     .eq('id', existingPlan.id);
             } else {
@@ -685,7 +746,8 @@ export const patientsApi = {
                     total_paid: updates.plan.totalPaid || 0,
                     payment_status: updates.plan.paymentStatus || 'pending',
                     payment_date: updates.plan.paymentDate || null,
-                    payment_method: updates.plan.paymentMethod || null
+                    payment_method: updates.plan.paymentMethod || null,
+                    modality_quotas: updates.plan.modalityQuotas && updates.plan.modalityQuotas.length > 0 ? updates.plan.modalityQuotas : null
                 });
             }
         }
@@ -694,6 +756,18 @@ export const patientsApi = {
     },
 
     async delete(id: string): Promise<void> {
+        // Remove dependent child records safely to prevent foreign key errors
+        await Promise.allSettled([
+            supabase.from('patient_plans').delete().eq('patient_id', id),
+            supabase.from('sessions').delete().eq('patient_id', id),
+            supabase.from('evaluations').delete().eq('patient_id', id),
+            supabase.from('evolutions').delete().eq('patient_id', id),
+            supabase.from('contracts').delete().eq('patient_id', id),
+            supabase.from('checkins').delete().eq('patient_id', id),
+            supabase.from('revenues').delete().eq('patient_id', id),
+            supabase.from('financial_transactions').delete().eq('patient_id', id)
+        ]);
+
         const { error } = await supabase
             .from('patients')
             .delete()
@@ -717,7 +791,7 @@ export const patientsApi = {
 // =====================================================
 
 export const sessionsApi = {
-    async getAll(filters?: { patientId?: string; professionalId?: string; unitId?: string }): Promise<Session[]> {
+    async getAll(filters?: { patientId?: string; professionalId?: string; unitId?: string; startDate?: string; endDate?: string }): Promise<Session[]> {
         let query = supabase
             .from('sessions')
             .select('*')
@@ -732,6 +806,12 @@ export const sessionsApi = {
         }
         if (filters?.unitId && filters.unitId !== 'ALL') {
             query = query.eq('unit_id', filters.unitId);
+        }
+        if (filters?.startDate) {
+            query = query.gte('date', filters.startDate);
+        }
+        if (filters?.endDate) {
+            query = query.lte('date', filters.endDate);
         }
 
         const { data: sessions, error } = await query;
@@ -792,6 +872,21 @@ export const sessionsApi = {
     },
 
     async create(session: Omit<Session, 'id'>): Promise<Session> {
+        // Verifica duplicidade ativa (mesmo paciente + profissional + data + hora)
+        if (session.patientId && session.professionalId && session.date && session.time && session.status !== 'Cancelada') {
+            const { data: existing } = await supabase
+                .from('sessions')
+                .select('id, time')
+                .eq('patient_id', session.patientId)
+                .eq('professional_id', session.professionalId)
+                .eq('date', session.date)
+                .neq('status', 'Cancelada');
+            const targetHHMM = session.time.slice(0, 5);
+            if ((existing || []).some((row: any) => (row.time || '').slice(0, 5) === targetHHMM)) {
+                throw new Error('Este paciente já possui agendamento com este profissional neste dia e horário.');
+            }
+        }
+
         const { data, error } = await supabase
             .from('sessions')
             .insert({
@@ -816,7 +911,12 @@ export const sessionsApi = {
             .select()
             .single();
 
-        if (error) throw error;
+        if (error) {
+            if ((error as any).code === '23505') {
+                throw new Error('Este paciente já possui agendamento com este profissional neste dia e horário.');
+            }
+            throw error;
+        }
 
         return {
             id: data.id,
@@ -840,7 +940,112 @@ export const sessionsApi = {
         };
     },
 
+    async createMany(sessionsList: Omit<Session, 'id'>[]): Promise<Session[]> {
+        if (sessionsList.length === 0) return [];
+
+        const makeKey = (pid: string, profId: string, d: string, t: string) =>
+            `${pid}|${profId}|${d}|${(t || '').slice(0, 5)}`;
+
+        // 1. Deduplica dentro do próprio lote
+        const seenInBatch = new Set<string>();
+        const uniqueBatch = sessionsList.filter(s => {
+            const key = makeKey(s.patientId, s.professionalId, s.date, s.time);
+            if (seenInBatch.has(key)) return false;
+            seenInBatch.add(key);
+            return true;
+        });
+
+        // 2. Consulta horários ativos já existentes no banco para pular duplicatas
+        const patientIds = Array.from(new Set(uniqueBatch.map(s => s.patientId).filter(Boolean)));
+        const dates = uniqueBatch.map(s => s.date).filter(Boolean).sort();
+        const existingKeys = new Set<string>();
+
+        if (patientIds.length > 0 && dates.length > 0) {
+            const { data: existingRows } = await supabase
+                .from('sessions')
+                .select('patient_id, professional_id, date, time')
+                .in('patient_id', patientIds)
+                .gte('date', dates[0])
+                .lte('date', dates[dates.length - 1])
+                .neq('status', 'Cancelada');
+
+            for (const row of existingRows || []) {
+                existingKeys.add(makeKey(row.patient_id, row.professional_id || '', row.date, row.time || ''));
+            }
+        }
+
+        const filteredBatch = uniqueBatch.filter(s => {
+            if (s.status === 'Cancelada') return true;
+            return !existingKeys.has(makeKey(s.patientId, s.professionalId, s.date, s.time));
+        });
+
+        if (filteredBatch.length === 0) return [];
+
+        const rows = filteredBatch.map(session => ({
+            patient_id: session.patientId,
+            professional_id: session.professionalId,
+            unit_id: session.unitId,
+            date: session.date,
+            time: session.time,
+            duration_minutes: session.duration || 30,
+            type: session.type,
+            status: session.status,
+            notes: session.notes || null,
+            signed: session.signed ?? false,
+            is_outside_plan: session.isOutsidePlan ?? false,
+            price: session.price || null,
+            signature_url: session.signatureUrl,
+            agreement_id: session.agreementId || null,
+            is_late_cancellation: session.isLateCancellation ?? false,
+            package_session_number: session.packageSessionNumber || null,
+            package_total_sessions: session.packageTotalSessions || null
+        }));
+
+        const { data, error } = await supabase
+            .from('sessions')
+            .insert(rows)
+            .select();
+
+        if (error) {
+            if ((error as any).code === '23505') {
+                throw new Error('Alguns horários já estavam agendados para este paciente/profissional.');
+            }
+            throw error;
+        }
+
+        return (data || []).map((row: any) => ({
+            id: row.id,
+            patientId: row.patient_id,
+            professionalId: row.professional_id,
+            unitId: row.unit_id,
+            date: row.date,
+            time: row.time,
+            duration: row.duration_minutes || 30,
+            type: row.type,
+            status: row.status as SessionStatus,
+            notes: row.notes || '',
+            signed: row.signed,
+            isOutsidePlan: row.is_outside_plan,
+            price: row.price,
+            signatureUrl: row.signature_url,
+            agreementId: row.agreement_id,
+            isLateCancellation: row.is_late_cancellation ?? false,
+            packageSessionNumber: row.package_session_number,
+            packageTotalSessions: row.package_total_sessions
+        }));
+    },
+
     async update(id: string, updates: Partial<Session>): Promise<Session> {
+        let prevSession: { status?: string; patient_id?: string; type?: string; is_outside_plan?: boolean } | null = null;
+        if (updates.status !== undefined) {
+            const { data: existing } = await supabase
+                .from('sessions')
+                .select('status, patient_id, type, is_outside_plan')
+                .eq('id', id)
+                .single();
+            prevSession = existing || null;
+        }
+
         const updateData: any = {};
         if (updates.patientId !== undefined) updateData.patient_id = updates.patientId;
         if (updates.professionalId !== undefined) updateData.professional_id = updates.professionalId;
@@ -869,6 +1074,21 @@ export const sessionsApi = {
 
         if (error) throw error;
 
+        // Baixa / estorno automático por modalidade ao marcar ou desmarcar 'Realizada'
+        if (prevSession && updates.status !== undefined && !data.is_outside_plan) {
+            const wasCompleted = prevSession.status === 'Realizada';
+            const isNowCompleted = data.status === 'Realizada';
+            if (!wasCompleted && isNowCompleted) {
+                patientPlansApi.deductSessionByModality(data.patient_id, data.type, -1).catch(err => {
+                    console.warn('Falha ao descontar saldo do plano:', err);
+                });
+            } else if (wasCompleted && !isNowCompleted) {
+                patientPlansApi.deductSessionByModality(data.patient_id, data.type, +1).catch(err => {
+                    console.warn('Falha ao estornar saldo do plano:', err);
+                });
+            }
+        }
+
         return {
             id: data.id,
             patientId: data.patient_id,
@@ -896,6 +1116,16 @@ export const sessionsApi = {
             .from('sessions')
             .delete()
             .eq('id', id);
+
+        if (error) throw error;
+    },
+
+    async deleteMany(ids: string[]): Promise<void> {
+        if (!ids || ids.length === 0) return;
+        const { error } = await supabase
+            .from('sessions')
+            .delete()
+            .in('id', ids);
 
         if (error) throw error;
     }
@@ -948,11 +1178,17 @@ export const specialtiesApi = {
 };
 
 export const planTemplatesApi = {
-    async getAll(): Promise<PlanTemplate[]> {
-        const { data, error } = await supabase
+    async getAll(unitId?: string): Promise<PlanTemplate[]> {
+        let query = supabase
             .from('plan_templates')
             .select('*')
             .order('name', { ascending: true });
+
+        if (unitId && unitId !== 'ALL') {
+            query = query.or(`unit_id.is.null,unit_id.eq.${unitId}`);
+        }
+
+        const { data, error } = await query;
 
         if (error) throw error;
 
@@ -960,15 +1196,17 @@ export const planTemplatesApi = {
             id: pt.id,
             name: pt.name,
             specialtyId: pt.specialty_id,
+            unitId: pt.unit_id || null,
             sessions: pt.sessions,
-            price: pt.price,
+            price: Number(pt.price || 0),
             description: pt.description,
             active: pt.active,
             autoRenew: pt.auto_renew,
             alertDaysBefore: pt.alert_days_before,
             financialLaunchType: pt.financial_launch_type,
             commissionType: pt.commission_type,
-            commissionValue: pt.commission_value
+            commissionValue: pt.commission_value,
+            modalityQuotas: Array.isArray(pt.modality_quotas) ? pt.modality_quotas : undefined
         }));
     },
 
@@ -977,7 +1215,8 @@ export const planTemplatesApi = {
             .from('plan_templates')
             .insert({
                 name: template.name,
-                specialty_id: template.specialtyId,
+                specialty_id: template.specialtyId || null,
+                unit_id: template.unitId || null,
                 sessions: template.sessions,
                 price: template.price,
                 description: template.description,
@@ -986,7 +1225,8 @@ export const planTemplatesApi = {
                 alert_days_before: template.alertDaysBefore ?? 7,
                 financial_launch_type: template.financialLaunchType || 'total',
                 commission_type: template.commissionType || 'none',
-                commission_value: template.commissionValue || 0
+                commission_value: template.commissionValue || 0,
+                modality_quotas: template.modalityQuotas && template.modalityQuotas.length > 0 ? template.modalityQuotas : null
             })
             .select()
             .single();
@@ -997,22 +1237,25 @@ export const planTemplatesApi = {
             id: data.id,
             name: data.name,
             specialtyId: data.specialty_id,
+            unitId: data.unit_id || null,
             sessions: data.sessions,
-            price: data.price,
+            price: Number(data.price || 0),
             description: data.description,
             active: data.active,
             autoRenew: data.auto_renew,
             alertDaysBefore: data.alert_days_before,
             financialLaunchType: data.financial_launch_type,
             commissionType: data.commission_type,
-            commissionValue: data.commission_value
+            commissionValue: data.commission_value,
+            modalityQuotas: Array.isArray(data.modality_quotas) ? data.modality_quotas : undefined
         };
     },
 
     async update(id: string, updates: Partial<PlanTemplate>): Promise<PlanTemplate> {
         const updateData: any = {};
         if (updates.name !== undefined) updateData.name = updates.name;
-        if (updates.specialtyId !== undefined) updateData.specialty_id = updates.specialtyId;
+        if (updates.specialtyId !== undefined) updateData.specialty_id = updates.specialtyId || null;
+        if (updates.unitId !== undefined) updateData.unit_id = updates.unitId || null;
         if (updates.sessions !== undefined) updateData.sessions = updates.sessions;
         if (updates.price !== undefined) updateData.price = updates.price;
         if (updates.description !== undefined) updateData.description = updates.description;
@@ -1022,6 +1265,9 @@ export const planTemplatesApi = {
         if (updates.financialLaunchType !== undefined) updateData.financial_launch_type = updates.financialLaunchType;
         if (updates.commissionType !== undefined) updateData.commission_type = updates.commissionType;
         if (updates.commissionValue !== undefined) updateData.commission_value = updates.commissionValue;
+        if (updates.modalityQuotas !== undefined) {
+            updateData.modality_quotas = updates.modalityQuotas && updates.modalityQuotas.length > 0 ? updates.modalityQuotas : null;
+        }
 
         const { data, error } = await supabase
             .from('plan_templates')
@@ -1036,15 +1282,17 @@ export const planTemplatesApi = {
             id: data.id,
             name: data.name,
             specialtyId: data.specialty_id,
+            unitId: data.unit_id || null,
             sessions: data.sessions,
-            price: data.price,
+            price: Number(data.price || 0),
             description: data.description,
             active: data.active,
             autoRenew: data.auto_renew,
             alertDaysBefore: data.alert_days_before,
             financialLaunchType: data.financial_launch_type,
             commissionType: data.commission_type,
-            commissionValue: data.commission_value
+            commissionValue: data.commission_value,
+            modalityQuotas: Array.isArray(data.modality_quotas) ? data.modality_quotas : undefined
         };
     },
 
@@ -1341,21 +1589,30 @@ export const managerMetricsApi = {
             ? Math.min(100, Math.round(((completedSessions + confirmedSessions) / totalEffective) * 100))
             : (totalSessions > 0 ? 0 : 0);
 
-        // Pacientes ativos com planos próximos do fim (<= 2 sessões restantes)
+        // Pacientes ativos com planos reais próximos do fim (<= 2 sessões restantes)
         const patientsNeedingRenewal = allPatients
             .map(p => {
-                const plan = (p as any).patient_plans?.[0] || (p as any).plan;
-                if (!plan || plan.remaining_sessions === undefined) return null;
-                if (plan.remaining_sessions > 2) return null;
+                const rawPlans = Array.isArray((p as any).patient_plans)
+                    ? [...(p as any).patient_plans].sort((a: any, b: any) =>
+                        new Date(b.created_at || b.payment_date || 0).getTime() - new Date(a.created_at || a.payment_date || 0).getTime()
+                    )
+                    : [];
+                const plan = rawPlans[0] || (p as any).plan;
+                if (!plan || isDummyParticularPlan(plan)) return null;
+                const totalSess = Number(plan.total_sessions ?? plan.totalSessions ?? 0);
+                const remSess = plan.remaining_sessions !== undefined
+                    ? Number(plan.remaining_sessions)
+                    : Number(plan.remainingSessions ?? NaN);
+                if (totalSess <= 0 || !Number.isFinite(remSess) || remSess > 2) return null;
                 return {
                     id: p.id,
                     name: p.name,
                     phone: p.phone,
                     photoUrl: p.photo_url,
                     planName: plan.name || 'Plano de Sessões',
-                    totalSessions: plan.total_sessions || 0,
-                    remainingSessions: Number(plan.remaining_sessions),
-                    expiresAt: plan.expires_at
+                    totalSessions: totalSess,
+                    remainingSessions: remSess,
+                    expiresAt: plan.expires_at ?? plan.expiresAt
                 };
             })
             .filter(Boolean);
@@ -1396,21 +1653,12 @@ export const auditLogsApi = {
                     category: item.category as AuditCategory,
                     action: item.action,
                     details: item.details,
-                    ipAddress: item.ip_address || '127.0.0.1',
+                    ipAddress: item.ip_address || '',
                     createdAt: item.created_at
                 }));
             }
         } catch (e) {
-            console.warn('Fallback to local storage audit logs');
-        }
-
-        if (allLogs.length === 0) {
-            const stored = localStorage.getItem('fisiostar_audit_logs');
-            if (stored) {
-                try {
-                    allLogs = JSON.parse(stored);
-                } catch (e) { }
-            }
+            console.error('Erro ao buscar audit_logs do banco:', e);
         }
 
         // Strict filter: Never display Super Admin in logs
@@ -1436,7 +1684,7 @@ export const auditLogsApi = {
             category: log.category,
             action: log.action,
             details: log.details,
-            ipAddress: '127.0.0.1',
+            ipAddress: '',
             createdAt: new Date().toISOString()
         };
 
@@ -1446,18 +1694,11 @@ export const auditLogsApi = {
                 user_role: log.userRole,
                 category: log.category,
                 action: log.action,
-                details: log.details,
-                ip_address: '127.0.0.1'
+                details: log.details
             }]);
         } catch (e) {
             console.warn('Could not insert audit log into PostgreSQL:', e);
         }
-
-        try {
-            const currentLogs = await this.getAll();
-            const updated = [newLog, ...currentLogs];
-            localStorage.setItem('fisiostar_audit_logs', JSON.stringify(updated.slice(0, 300)));
-        } catch (e) { }
 
         return newLog;
     }
@@ -2372,8 +2613,18 @@ export const patientPlansApi = {
     async getAll(): Promise<any[]> {
         const { data, error } = await supabase
             .from('patient_plans')
-            .select('*, patients(id, name, unit_id)')
+            .select('*, patients(id, name, unit_id), professionals(id, name, specialty)')
             .order('payment_date', { ascending: false });
+        if (error) throw error;
+        return data || [];
+    },
+
+    async getByPatientId(patientId: string): Promise<any[]> {
+        const { data, error } = await supabase
+            .from('patient_plans')
+            .select('*, professionals(id, name, specialty)')
+            .eq('patient_id', patientId)
+            .order('created_at', { ascending: false });
         if (error) throw error;
         return data || [];
     },
@@ -2382,24 +2633,39 @@ export const patientPlansApi = {
         patientId: string;
         name: string;
         totalSessions: number;
+        remainingSessions?: number;
         price: number;
-        paymentDate: string;
+        amountPaid?: number;
+        paymentHistory?: any[];
+        expiresAt?: string | null;
+        paymentDate?: string | null;
         paymentMethod: string;
+        paymentStatus?: string;
+        professionalId?: string | null;
+        modalityQuotas?: PlanModalityQuota[] | null;
     }): Promise<any> {
+        const effectiveStatus = payload.paymentStatus || 'paid';
+        const effectiveAmountPaid = payload.amountPaid !== undefined
+            ? Number(payload.amountPaid)
+            : (effectiveStatus === 'paid' ? Number(payload.price || 0) : 0);
         const { data, error } = await supabase
             .from('patient_plans')
             .insert({
                 patient_id: payload.patientId,
                 name: payload.name,
                 total_sessions: payload.totalSessions,
-                remaining_sessions: payload.totalSessions,
-                expires_at: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+                remaining_sessions: payload.remainingSessions !== undefined ? payload.remainingSessions : payload.totalSessions,
+                expires_at: payload.expiresAt || null,
                 total_paid: payload.price,
-                payment_status: 'paid',
-                payment_date: payload.paymentDate,
-                payment_method: payload.paymentMethod
+                amount_paid: effectiveAmountPaid,
+                payment_history: Array.isArray(payload.paymentHistory) ? payload.paymentHistory : [],
+                payment_status: effectiveStatus,
+                payment_date: payload.paymentDate || null,
+                payment_method: payload.paymentMethod,
+                professional_id: payload.professionalId || null,
+                modality_quotas: payload.modalityQuotas && payload.modalityQuotas.length > 0 ? payload.modalityQuotas : null
             })
-            .select('*, patients(id, name, unit_id)')
+            .select('*, patients(id, name, unit_id), professionals(id, name, specialty)')
             .single();
         if (error) throw error;
         return data;
@@ -2408,32 +2674,196 @@ export const patientPlansApi = {
     async update(id: string, payload: Partial<{
         name: string;
         totalSessions: number;
+        remainingSessions: number;
         price: number;
+        amountPaid: number;
+        paymentHistory: any[];
+        expiresAt: string;
         paymentDate: string;
         paymentMethod: string;
         paymentStatus: string;
+        professionalId: string | null;
+        modalityQuotas: PlanModalityQuota[] | null;
     }>): Promise<any> {
         const updateData: any = {};
         if (payload.name !== undefined) updateData.name = payload.name;
         if (payload.totalSessions !== undefined) updateData.total_sessions = payload.totalSessions;
+        if (payload.remainingSessions !== undefined) updateData.remaining_sessions = payload.remainingSessions;
         if (payload.price !== undefined) updateData.total_paid = payload.price;
+        if (payload.amountPaid !== undefined) updateData.amount_paid = payload.amountPaid;
+        if (payload.paymentHistory !== undefined) updateData.payment_history = payload.paymentHistory;
+        if (payload.expiresAt !== undefined) updateData.expires_at = payload.expiresAt;
         if (payload.paymentDate !== undefined) updateData.payment_date = payload.paymentDate;
         if (payload.paymentMethod !== undefined) updateData.payment_method = payload.paymentMethod;
         if (payload.paymentStatus !== undefined) updateData.payment_status = payload.paymentStatus;
+        if (payload.professionalId !== undefined) updateData.professional_id = payload.professionalId;
+        if (payload.modalityQuotas !== undefined) {
+            updateData.modality_quotas = payload.modalityQuotas && payload.modalityQuotas.length > 0 ? payload.modalityQuotas : null;
+        }
 
         const { data, error } = await supabase
             .from('patient_plans')
             .update(updateData)
             .eq('id', id)
-            .select('*, patients(id, name, unit_id)')
+            .select('*, patients(id, name, unit_id), professionals(id, name, specialty)')
             .single();
         if (error) throw error;
         return data;
     },
 
+    async deductSessionByModality(patientId: string, sessionType?: string | null, delta: number = -1): Promise<any | null> {
+        const { data: plans, error } = await supabase
+            .from('patient_plans')
+            .select('*')
+            .eq('patient_id', patientId)
+            .order('created_at', { ascending: false });
+
+        if (error || !plans || plans.length === 0) return null;
+
+        // Se for desconto (-1), prioriza o plano mais recente que ainda tenha saldo (ou compatível com a modalidade)
+        const targetPlan = delta < 0
+            ? (plans.find((p: any) => {
+                if (Array.isArray(p.modality_quotas) && p.modality_quotas.length > 0) {
+                    const idx = findMatchingModalityQuotaIndex(p.modality_quotas, sessionType);
+                    return idx !== -1 && (p.modality_quotas[idx].remainingSessions ?? 0) > 0;
+                }
+                return (p.remaining_sessions ?? 0) > 0;
+            }) || plans[0])
+            : plans[0];
+
+        if (!targetPlan) return null;
+
+        if (Array.isArray(targetPlan.modality_quotas) && targetPlan.modality_quotas.length > 0) {
+            const quotas: PlanModalityQuota[] = targetPlan.modality_quotas.map((q: any) => ({ ...q }));
+            const idx = findMatchingModalityQuotaIndex(quotas, sessionType);
+            if (idx === -1) {
+                // Modalidade da sessão não pertence às cotas deste combo — não desconta errado
+                return null;
+            }
+            const nextQuotaRem = Math.max(0, Math.min(quotas[idx].totalSessions, (quotas[idx].remainingSessions ?? 0) + delta));
+            quotas[idx] = { ...quotas[idx], remainingSessions: nextQuotaRem };
+            const totalRemaining = quotas.reduce((sum, q) => sum + Math.max(0, Number(q.remainingSessions || 0)), 0);
+
+            const { data: updated, error: updErr } = await supabase
+                .from('patient_plans')
+                .update({
+                    modality_quotas: quotas,
+                    remaining_sessions: totalRemaining
+                })
+                .eq('id', targetPlan.id)
+                .select('*')
+                .single();
+
+            if (updErr) throw updErr;
+            return updated;
+        }
+
+        const currentRem = Number(targetPlan.remaining_sessions ?? 0);
+        const totalSess = Number(targetPlan.total_sessions ?? currentRem);
+        const nextRem = Math.max(0, Math.min(totalSess, currentRem + delta));
+
+        const { data: updated, error: updErr } = await supabase
+            .from('patient_plans')
+            .update({ remaining_sessions: nextRem })
+            .eq('id', targetPlan.id)
+            .select('*')
+            .single();
+
+        if (updErr) throw updErr;
+        return updated;
+    },
+
     async delete(id: string): Promise<void> {
+        // Also remove linked revenues if any
+        await supabase
+            .from('revenues')
+            .delete()
+            .eq('patient_plan_id', id);
+
         const { error } = await supabase
             .from('patient_plans')
+            .delete()
+            .eq('id', id);
+        if (error) throw error;
+    }
+};
+
+// =====================================================
+// PATIENT DOCUMENTS API (Atestados, Laudos & Anexos)
+// =====================================================
+const mapPatientDocument = (row: any): PatientDocument => ({
+    id: row.id,
+    patientId: row.patient_id,
+    category: row.category as PatientDocumentCategory,
+    title: row.title,
+    notes: row.notes || undefined,
+    documentDate: row.document_date,
+    validUntil: row.valid_until || undefined,
+    daysOff: row.days_off !== null && row.days_off !== undefined ? Number(row.days_off) : undefined,
+    filePath: row.file_path,
+    fileUrl: row.file_url || undefined,
+    fileName: row.file_name,
+    fileType: row.file_type || undefined,
+    fileSize: row.file_size !== null && row.file_size !== undefined ? Number(row.file_size) : undefined,
+    uploadedBy: row.uploaded_by || undefined,
+    createdAt: row.created_at
+});
+
+export const patientDocumentsApi = {
+    async getByPatientId(patientId: string): Promise<PatientDocument[]> {
+        const { data, error } = await supabase
+            .from('patient_documents')
+            .select('*')
+            .eq('patient_id', patientId)
+            .order('document_date', { ascending: false })
+            .order('created_at', { ascending: false });
+
+        if (error) throw error;
+        return (data || []).map(mapPatientDocument);
+    },
+
+    async create(payload: {
+        patientId: string;
+        category: PatientDocumentCategory;
+        title: string;
+        notes?: string;
+        documentDate: string;
+        validUntil?: string | null;
+        daysOff?: number | null;
+        filePath: string;
+        fileUrl?: string;
+        fileName: string;
+        fileType?: string;
+        fileSize?: number;
+        uploadedBy?: string;
+    }): Promise<PatientDocument> {
+        const { data, error } = await supabase
+            .from('patient_documents')
+            .insert({
+                patient_id: payload.patientId,
+                category: payload.category,
+                title: payload.title,
+                notes: payload.notes || null,
+                document_date: payload.documentDate,
+                valid_until: payload.validUntil || null,
+                days_off: payload.daysOff !== undefined && payload.daysOff !== null ? payload.daysOff : null,
+                file_path: payload.filePath,
+                file_url: payload.fileUrl || null,
+                file_name: payload.fileName,
+                file_type: payload.fileType || null,
+                file_size: payload.fileSize ?? null,
+                uploaded_by: payload.uploadedBy || null
+            })
+            .select('*')
+            .single();
+
+        if (error) throw error;
+        return mapPatientDocument(data);
+    },
+
+    async delete(id: string): Promise<void> {
+        const { error } = await supabase
+            .from('patient_documents')
             .delete()
             .eq('id', id);
         if (error) throw error;

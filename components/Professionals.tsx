@@ -15,6 +15,7 @@ interface ProfessionalsProps {
 const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
     const [professionalsList, setProfessionalsList] = useState<Professional[]>([]);
     const [secretaries, setSecretaries] = useState<SystemUser[]>([]);
+    const [adminUnitFilter, setAdminUnitFilter] = useState<'ALL' | string>('ALL');
     const [specialties, setSpecialties] = useState<Specialty[]>([]);
     const [unitName, setUnitName] = useState('');
     const [loading, setLoading] = useState(true);
@@ -86,8 +87,12 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
             setSessions(sessionsData);
             setSpecialties(specialtiesData.filter(s => s.active !== false));
 
-            const secs = usersData.filter(u => u.role === 'secretary' && (currentUnit === 'ALL' || !u.unitId || u.unitId === currentUnit));
-            setSecretaries(secs);
+            const adminUsers = usersData.filter(u => {
+                if (u.role === 'secretary' || (u.role as string) === 'financial') return true;
+                if (u.role === 'admin' && !profsData.some(p => p.email?.toLowerCase() === u.email?.toLowerCase())) return true;
+                return false;
+            });
+            setSecretaries(adminUsers);
 
         } catch (error) {
             console.error('Error loading professionals data:', error);
@@ -95,6 +100,12 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
             setLoading(false);
         }
     }
+
+    const displayedAdminTeam = secretaries.filter(sec => {
+        if (adminUnitFilter === 'ALL') return true;
+        if ((sec.role as string) === 'financial' || !sec.unitId) return true;
+        return sec.unitId === adminUnitFilter;
+    });
 
     const unitProfessionals = (currentUnit === 'ALL' ? professionalsList : professionalsList.filter(p => p.unitIds.includes(currentUnit)))
         .filter(isClinicalProfessional);
@@ -239,25 +250,6 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
     };
 
     const calculatePayroll = (professionalId: string) => {
-        const profSessions = sessions.filter(s =>
-            s.professionalId === professionalId &&
-            s.status === 'Realizada'
-        );
-
-        const totalAmount = profSessions.reduce((sum) => {
-            const prof = professionalsList.find(p => p.id === professionalId);
-            return sum + (prof?.hourlyRate || 0);
-        }, 0);
-
-        return { count: profSessions.length, total: totalAmount };
-    };
-
-    const handleGeneratePayments = async () => {
-        if (unitProfessionals.length === 0) {
-            toast.error('Nenhum profissional para gerar pagamento');
-            return;
-        }
-
         const now = new Date();
         const year = now.getFullYear();
         const month = now.getMonth();
@@ -265,31 +257,20 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
         const periodStart = `${year}-${String(month + 1).padStart(2, '0')}-01`;
         const periodEnd = `${year}-${String(month + 1).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
-        try {
-            let created = 0;
-            for (const prof of unitProfessionals) {
-                const payroll = calculatePayroll(prof.id);
-                if (payroll.count > 0) {
-                    await paymentsApi.create({
-                        professionalId: prof.id,
-                        periodStart,
-                        periodEnd,
-                        totalSessions: payroll.count,
-                        amountPerSession: prof.hourlyRate,
-                        totalAmount: payroll.total
-                    });
-                    created++;
-                }
-            }
-            if (created > 0) {
-                toast.success(`${created} pagamento(s) gerado(s) com sucesso! Acesse Financeiro Geral para quitar.`);
-            } else {
-                toast.error('Nenhuma sessão realizada no período');
-            }
-        } catch (error) {
-            console.error('Error generating payments:', error);
-            toast.error('Erro ao gerar pagamentos');
-        }
+        const profSessions = sessions.filter(s =>
+            s.professionalId === professionalId &&
+            s.status === 'Realizada' &&
+            s.date >= periodStart &&
+            s.date <= periodEnd
+        );
+
+        const prof = professionalsList.find(p => p.id === professionalId);
+        const totalAmount = profSessions.reduce((sum, s) => {
+            const val = s.price && Number(s.price) > 0 ? Number(s.price) : (prof?.hourlyRate || 0);
+            return sum + val;
+        }, 0);
+
+        return { count: profSessions.length, total: totalAmount };
     };
 
     const [isSecretaryModalOpen, setIsSecretaryModalOpen] = useState(false);
@@ -485,18 +466,11 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
                     <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                         <Link
                             to="/financeiro"
-                            className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold rounded-lg transition-colors border border-blue-200"
+                            className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg transition-colors shadow-sm"
                         >
                             <DollarSign className="w-3.5 h-3.5" />
-                            Gerenciar Folha no Financeiro Geral
+                            Conferir & Fechar Folha no Financeiro
                         </Link>
-                        <button
-                            onClick={handleGeneratePayments}
-                            className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 text-white text-xs font-bold rounded-lg hover:bg-emerald-700 transition-colors shadow-sm"
-                        >
-                            <FileText className="w-3.5 h-3.5" />
-                            Gerar Pagamentos
-                        </button>
                         <button
                             onClick={() => handleOpenModal()}
                             className="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm"
@@ -607,18 +581,50 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
 
             {/* Administrative Team List */}
             <div className="bg-white rounded-2xl border border-gray-200 shadow-sm overflow-hidden">
-                <div className="border-b border-gray-100 p-4 bg-gray-50/50 flex justify-between items-center">
-                    <h3 className="font-bold text-gray-900 flex items-center gap-2 text-sm">
-                        <UserCog className="w-4 h-4 text-purple-600" />
-                        Equipe Administrativa, Recepção & Gestão
-                    </h3>
-                    <button
-                        onClick={() => handleOpenSecretaryModal()}
-                        className="bg-purple-600 hover:bg-purple-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm"
-                    >
-                        <Plus className="w-3.5 h-3.5" />
-                        Novo Colaborador
-                    </button>
+                <div className="border-b border-gray-100 p-4 bg-gray-50/50 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                    <div>
+                        <h3 className="font-bold text-gray-900 flex items-center gap-2 text-sm">
+                            <UserCog className="w-4 h-4 text-purple-600" />
+                            Equipe Administrativa, Recepção & Gestão
+                        </h3>
+                        <p className="text-[11px] text-gray-500 mt-0.5">
+                            Gestão de acessos da recepção, secretaria e financeiro da rede.
+                        </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        {availableUnits.length > 0 && (
+                            <div className="flex items-center bg-gray-100 p-0.5 rounded-lg border border-gray-200 text-xs">
+                                <button
+                                    type="button"
+                                    onClick={() => setAdminUnitFilter('ALL')}
+                                    className={`px-2.5 py-1 rounded-md font-semibold transition-all ${adminUnitFilter === 'ALL' ? 'bg-white text-purple-700 shadow-2xs' : 'text-gray-500 hover:text-gray-900'}`}
+                                >
+                                    Todas ({secretaries.length})
+                                </button>
+                                {availableUnits.map(u => {
+                                    const count = secretaries.filter(s => s.unitId === u.id || (s.role as string) === 'financial' || !s.unitId).length;
+                                    const shortName = u.name.includes('Araranguá') ? 'Araranguá' : u.name.includes('Arroio') ? 'Arroio' : u.name;
+                                    return (
+                                        <button
+                                            key={u.id}
+                                            type="button"
+                                            onClick={() => setAdminUnitFilter(u.id)}
+                                            className={`px-2.5 py-1 rounded-md font-semibold transition-all ${adminUnitFilter === u.id ? 'bg-white text-purple-700 shadow-2xs' : 'text-gray-500 hover:text-gray-900'}`}
+                                        >
+                                            {shortName} ({count})
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        )}
+                        <button
+                            onClick={() => handleOpenSecretaryModal()}
+                            className="bg-purple-600 hover:bg-purple-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm shrink-0"
+                        >
+                            <Plus className="w-3.5 h-3.5" />
+                            Novo Colaborador
+                        </button>
+                    </div>
                 </div>
 
                 <div className="overflow-x-auto">
@@ -634,7 +640,7 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-gray-100">
-                            {secretaries.length > 0 ? secretaries.map(sec => (
+                            {displayedAdminTeam.length > 0 ? displayedAdminTeam.map(sec => (
                                 <tr key={sec.id} className="hover:bg-gray-50/50 transition-colors">
                                     <td className="px-6 py-4">
                                         <div className="flex items-center gap-3">
@@ -691,7 +697,7 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
                             )) : (
                                 <tr>
                                     <td colSpan={6} className="px-6 py-12 text-center text-gray-400">
-                                        Nenhum colaborador encontrado nesta unidade.
+                                        Nenhum colaborador encontrado no filtro selecionado.
                                     </td>
                                 </tr>
                             )}
@@ -782,7 +788,7 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
                                         </select>
                                     </div>
 
-                                    <div className="grid grid-cols-2 gap-3">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                         <div>
                                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">CRF / Registro *</label>
                                             <input
@@ -807,7 +813,7 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
                                         </div>
                                     </div>
 
-                                    <div className="grid grid-cols-2 gap-3">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                         <div>
                                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">Tipo de Pessoa</label>
                                             <select
@@ -844,7 +850,7 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
                                         />
                                     </div>
 
-                                    <div className="grid grid-cols-3 gap-2">
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                                         <div>
                                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">Banco</label>
                                             <input
@@ -1062,12 +1068,6 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
                                                 {specialties.map(s => (
                                                     <option key={s.id} value={s.name} />
                                                 ))}
-                                                <option value="Pilates" />
-                                                <option value="Fisioterapia Geral" />
-                                                <option value="RPG" />
-                                                <option value="Hidroterapia" />
-                                                <option value="Osteopatia" />
-                                                <option value="Avaliação" />
                                             </datalist>
                                         </div>
 
@@ -1179,7 +1179,7 @@ const Professionals: React.FC<ProfessionalsProps> = ({ currentUnit }) => {
                 <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
                     <div className="absolute inset-0 bg-black/40 backdrop-blur-sm transition-opacity" onClick={() => setIsSecretaryModalOpen(false)} />
 
-                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl relative z-10 animate-fade-in overflow-hidden">
+                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[90vh] overflow-y-auto relative z-10 animate-fade-in">
                         <div className="flex justify-between items-center px-6 py-4 border-b border-gray-100 bg-gray-50/70">
                             <div>
                                 <h2 className="text-xl font-bold text-gray-900">{selectedSecretary ? 'Editar Colaborador' : 'Novo Colaborador'}</h2>

@@ -289,7 +289,7 @@ export const RoomBookingView: React.FC<RoomBookingViewProps> = ({
 
       {/* Aviso Modo Visualização (Secretária / Financeiro) */}
       {isViewOnly && (
-        <div className="p-3.5 bg-blue-50/80 border border-blue-100 rounded-xl flex items-center justify-between gap-3 text-xs text-blue-800">
+        <div className="p-3.5 bg-blue-50/80 border border-blue-100 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-blue-800">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-blue-600 shrink-0" />
             <span>
@@ -460,7 +460,7 @@ export const RoomBookingView: React.FC<RoomBookingViewProps> = ({
             onClick={() => setIsModalOpen(false)}
           />
 
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md relative z-10 overflow-hidden animate-fade-in border border-gray-100">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto relative z-10 animate-fade-in border border-gray-100">
             <div className="bg-gradient-to-r from-primary to-primary-hover p-5 text-white flex justify-between items-center">
               <div className="flex items-center gap-2.5">
                 <DoorClosed className="w-6 h-6 text-white" />
@@ -514,7 +514,7 @@ export const RoomBookingView: React.FC<RoomBookingViewProps> = ({
               </div>
 
               {/* Data & Horários */}
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1">
                     Horário Início *
@@ -585,7 +585,7 @@ export const RoomBookingView: React.FC<RoomBookingViewProps> = ({
             onClick={() => setIsRoomModalOpen(false)}
           />
 
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md relative z-10 overflow-hidden animate-fade-in border border-gray-100">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto relative z-10 animate-fade-in border border-gray-100">
             <div className="p-5 border-b border-gray-100 bg-gray-50/70 flex justify-between items-center">
               <h3 className="font-bold text-base text-gray-900 flex items-center gap-2">
                 <DoorClosed className="w-5 h-5 text-primary" />

@@ -66,5 +66,42 @@ export const storageApi = {
         const fileExt = file.name.split('.').pop() || 'jpg';
         const filePath = `user_${userId}_${Date.now()}.${fileExt}`;
         return this.uploadFile('avatars', filePath, file);
+    },
+
+    async uploadPatientDocument(file: File, patientId: string): Promise<{ filePath: string; publicUrl: string }> {
+        const safeName = file.name
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^a-zA-Z0-9._-]/g, '_')
+            .slice(0, 80);
+        const filePath = `patients/${patientId}/${Date.now()}_${safeName || 'documento'}`;
+        const publicUrl = await this.uploadFile('documents', filePath, file);
+        return { filePath, publicUrl };
+    },
+
+    async getSignedDocumentUrl(filePath: string, expiresInSeconds = 3600): Promise<string> {
+        const { data, error } = await supabase.storage
+            .from('documents')
+            .createSignedUrl(filePath, expiresInSeconds);
+
+        if (!error && data?.signedUrl) {
+            return data.signedUrl;
+        }
+
+        const { data: pub } = supabase.storage
+            .from('documents')
+            .getPublicUrl(filePath);
+
+        return pub.publicUrl;
+    },
+
+    async deleteFile(bucket: StorageBucket, filePath: string): Promise<void> {
+        if (!filePath) return;
+        const { error } = await supabase.storage
+            .from(bucket)
+            .remove([filePath]);
+        if (error) {
+            console.warn('Erro ao remover arquivo do storage:', error.message);
+        }
     }
 };

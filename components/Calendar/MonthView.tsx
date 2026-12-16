@@ -117,8 +117,11 @@ const MonthView: React.FC<MonthViewProps> = ({ currentDate, sessions, profession
                 <span className="text-lg font-semibold text-gray-800 capitalize">{monthName}</span>
             </div>
 
-            {/* Week Day Headers */}
-            <div className="grid grid-cols-7 border-b border-gray-200 bg-gray-50">
+            {/* Scrollable Container for Mobile Responsiveness */}
+            <div className="overflow-x-auto flex-1 flex flex-col min-w-full custom-scrollbar">
+                <div className="min-w-[600px] flex-1 flex flex-col">
+                    {/* Week Day Headers */}
+                    <div className="grid grid-cols-7 border-b border-gray-200 bg-gray-50">
                 {weekDays.map((day, idx) => (
                     <div key={idx} className="py-2 text-center text-xs font-semibold text-gray-600 border-r border-gray-200 last:border-r-0">
                         {day}
@@ -183,6 +186,8 @@ const MonthView: React.FC<MonthViewProps> = ({ currentDate, sessions, profession
                         </div>
                     );
                 })}
+            </div>
+                </div>
             </div>
         </div>
     );

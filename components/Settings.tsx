@@ -1113,7 +1113,7 @@ const Settings: React.FC<SettingsProps> = ({
                 <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
                     <div className="absolute inset-0 bg-black/40 backdrop-blur-xs transition-opacity" onClick={() => setIsUserModalOpen(false)} />
 
-                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md relative z-10 animate-fade-in overflow-hidden">
+                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto relative z-10 animate-fade-in">
                         <div className="flex justify-between items-center p-5 border-b border-gray-100 bg-gray-50/50">
                             <div>
                                 <h3 className="font-bold text-gray-900 text-base">{userFormData.id ? 'Editar Colaborador' : 'Novo Colaborador'}</h3>
@@ -1206,7 +1206,7 @@ const Settings: React.FC<SettingsProps> = ({
                 <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
                     <div className="absolute inset-0 bg-black/40 backdrop-blur-xs transition-opacity" onClick={() => setIsAgreementModalOpen(false)} />
 
-                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md relative z-10 animate-fade-in overflow-hidden">
+                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto relative z-10 animate-fade-in">
                         <div className="flex justify-between items-center p-5 border-b border-gray-100 bg-gray-50/50">
                             <div>
                                 <h3 className="font-bold text-gray-900 text-base">{agreementFormData.id ? 'Editar Convênio' : 'Novo Convênio'}</h3>
@@ -1230,7 +1230,7 @@ const Settings: React.FC<SettingsProps> = ({
                                 />
                             </div>
 
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 <div>
                                     <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">CNPJ</label>
                                     <input
@@ -1255,7 +1255,7 @@ const Settings: React.FC<SettingsProps> = ({
                                 </div>
                             </div>
 
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 <div>
                                     <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">Telefone</label>
                                     <input

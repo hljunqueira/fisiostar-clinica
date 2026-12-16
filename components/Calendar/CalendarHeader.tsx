@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { ChevronLeft, ChevronRight, X, Plus, RefreshCw, Users, Palette, ChevronDown, Search, Check } from 'lucide-react';
-import { Unit, Professional, SessionStatus, Agreement } from '../../types';
+import { Unit, Professional, SessionStatus, Agreement, Room } from '../../types';
 import CalendarColorModal, { ColorConfig, getSavedColorConfig, PRESET_SWATCHES } from './CalendarColorModal';
 
 export type ViewMode = 'day' | 'week' | 'month' | 'dayList' | 'weekList';
@@ -22,8 +22,13 @@ interface CalendarHeaderProps {
     filterAgreement?: string;
     setFilterAgreement?: (agreement: string) => void;
     agreements?: Agreement[];
+    filterRoom?: string;
+    setFilterRoom?: (roomId: string) => void;
+    rooms?: Room[];
+    availableSpecialties?: string[];
     filterPatient?: string;
     setFilterPatient?: (patient: string) => void;
+    onClearAllFilters?: () => void;
     unit: Unit | null;
     professionals: Professional[];
     onNewAppointment: () => void;
@@ -50,8 +55,13 @@ const CalendarHeader: React.FC<CalendarHeaderProps> = ({
     filterAgreement = 'all',
     setFilterAgreement,
     agreements = [],
+    filterRoom = 'all',
+    setFilterRoom,
+    rooms = [],
+    availableSpecialties,
     filterPatient = '',
     setFilterPatient,
+    onClearAllFilters,
     unit,
     professionals,
     onNewAppointment,
@@ -177,16 +187,20 @@ const CalendarHeader: React.FC<CalendarHeaderProps> = ({
             });
             return Array.from(new Set(list.filter(Boolean)));
         }
-        return unit
-            ? unit.specialties
+        const base = unit
+            ? (unit.specialties || [])
             : Array.from(new Set(professionals.flatMap(p => p.specialty ? p.specialty.split(',').map(s => s.trim()) : []).filter(Boolean)));
-    }, [unit, professionals, hideProfessionalFilter]);
+        if (availableSpecialties && availableSpecialties.length > 0) {
+            return Array.from(new Set([...base, ...availableSpecialties])).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+        }
+        return base;
+    }, [unit, professionals, hideProfessionalFilter, availableSpecialties]);
 
-    // Calculate week range for display
+    // Calculate week range for display (on Sunday advance to upcoming Monday Mon-Sat)
     const getWeekRange = () => {
         const startOfWeek = new Date(selectedDate);
         const day = startOfWeek.getDay();
-        const diff = startOfWeek.getDate() - day + (day === 0 ? -6 : 1);
+        const diff = startOfWeek.getDate() + (day === 0 ? 1 : 1 - day);
         startOfWeek.setDate(diff);
 
         const endOfWeek = new Date(startOfWeek);
@@ -211,7 +225,7 @@ const CalendarHeader: React.FC<CalendarHeaderProps> = ({
         onDateSelect(newDate);
     };
 
-    const inputValue = selectedDate.toISOString().split('T')[0];
+    const inputValue = `${selectedDate.getFullYear()}-${(selectedDate.getMonth() + 1).toString().padStart(2, '0')}-${selectedDate.getDate().toString().padStart(2, '0')}`;
 
     // Get navigation amount based on view mode
     const getNavAmount = () => {
@@ -323,9 +337,9 @@ const CalendarHeader: React.FC<CalendarHeaderProps> = ({
                 </div>
             </div>
 
-            {/* BOTTOM ROW: Filters (Status, Paciente, Especialidade, Profissional on the SAME line) */}
-            <div className="px-3 py-1.5 bg-gray-50/70 flex items-center justify-between gap-2 overflow-visible text-xs flex-wrap md:flex-nowrap rounded-b-xl relative">
-                <div className="flex items-center gap-2.5">
+            {/* BOTTOM ROW: Filters (Status, Paciente, Especialidade, Profissional) */}
+            <div className="px-3 py-2 bg-gray-50/70 flex items-center justify-between gap-2 overflow-visible text-xs flex-wrap rounded-b-xl relative">
+                <div className="flex items-center gap-2 flex-wrap w-full xl:w-auto">
                     {/* Status Filter */}
                     <div className="flex items-center gap-1">
                         <label className="text-xs text-gray-500 font-semibold">Status:</label>
@@ -397,18 +411,50 @@ const CalendarHeader: React.FC<CalendarHeaderProps> = ({
                             ))}
                         </select>
                     </div>
+
+                    {/* Room / Sala Filter */}
+                    {setFilterRoom && rooms.length > 0 && (
+                        <div className="flex items-center gap-1">
+                            <label className="text-xs text-gray-500 font-semibold">Sala:</label>
+                            <select
+                                className="text-xs border border-gray-200 rounded-lg px-2 py-1 bg-white text-gray-700 outline-none focus:border-blue-400 font-medium max-w-[150px]"
+                                value={filterRoom}
+                                onChange={(e) => setFilterRoom(e.target.value)}
+                            >
+                                <option value="all">Todas as salas</option>
+                                {rooms.map(room => (
+                                    <option key={room.id} value={room.id}>
+                                        {room.name}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                    )}
+
+                    {/* Clear All Filters Button */}
+                    {onClearAllFilters && (filterStatus !== 'all' || filterSpecialty !== 'all' || filterAgreement !== 'all' || filterRoom !== 'all' || Boolean(filterPatient.trim()) || currentSelectedProfIds.length > 0) && (
+                        <button
+                            type="button"
+                            onClick={onClearAllFilters}
+                            className="px-2 py-1 text-[11px] font-bold text-red-600 hover:bg-red-50 border border-red-200 rounded-lg transition-colors flex items-center gap-1 cursor-pointer"
+                            title="Limpar todos os filtros ativos"
+                        >
+                            <X className="w-3 h-3" />
+                            <span>Limpar filtros</span>
+                        </button>
+                    )}
                 </div>
 
                 {/* Professionals Multiselect Dropdown with Checkboxes */}
                 {!hideProfessionalFilter && (
-                    <div className="flex items-center gap-1 border-l border-gray-200 pl-2.5 shrink-0 relative" ref={profDropdownRef}>
-                        <Users className="w-3.5 h-3.5 text-gray-400" />
-                        <label className="text-xs text-gray-500 font-semibold">Profissional:</label>
+                    <div className="flex items-center gap-1.5 xl:border-l xl:border-gray-200 xl:pl-2.5 shrink-0 relative w-full sm:w-auto" ref={profDropdownRef}>
+                        <Users className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                        <label className="text-xs text-gray-500 font-semibold shrink-0">Profissional:</label>
 
                         <button
                             type="button"
                             onClick={() => setIsProfDropdownOpen(prev => !prev)}
-                            className={`text-xs border rounded-lg px-2 py-1 bg-white text-gray-700 outline-none font-medium flex items-center justify-between gap-1.5 min-w-[170px] max-w-[240px] transition-all duration-150 cursor-pointer shadow-2xs ${
+                            className={`text-xs border rounded-lg px-2 py-1 bg-white text-gray-700 outline-none font-medium flex items-center justify-between gap-1.5 flex-1 sm:flex-none sm:min-w-[170px] sm:max-w-[240px] transition-all duration-150 cursor-pointer shadow-2xs ${
                                 isProfDropdownOpen
                                     ? 'border-blue-500 ring-2 ring-blue-100'
                                     : currentSelectedProfIds.length > 0
@@ -466,7 +512,7 @@ const CalendarHeader: React.FC<CalendarHeaderProps> = ({
 
                         {/* Dropdown Menu com Checkboxes */}
                         {isProfDropdownOpen && (
-                            <div className="absolute right-0 top-full mt-1.5 z-50 w-72 bg-white rounded-xl shadow-xl border border-gray-200 py-2 animate-in fade-in zoom-in-95 duration-100 flex flex-col text-xs">
+                            <div className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1.5 z-50 w-[calc(100vw-2rem)] sm:w-72 max-w-[320px] bg-white rounded-xl shadow-xl border border-gray-200 py-2 animate-in fade-in zoom-in-95 duration-100 flex flex-col text-xs">
                                 {/* Search input */}
                                 <div className="px-2.5 pb-2">
                                     <div className="relative">
@@ -610,6 +656,7 @@ const CalendarHeader: React.FC<CalendarHeaderProps> = ({
                     isOpen={isColorModalOpen}
                     onClose={() => setIsColorModalOpen(false)}
                     professionals={professionals}
+                    specialtiesList={specialties}
                     onSaveConfig={(cfg) => {
                         if (onColorConfigChange) onColorConfigChange(cfg);
                     }}

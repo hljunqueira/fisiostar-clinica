@@ -225,7 +225,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
             {/* Modal for Admin to Create Announcement */}
             {isModalOpen && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-fade-in">
-                    <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-gray-100">
+                    <div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 shadow-2xl border border-gray-100">
                         <div className="flex justify-between items-center pb-4 border-b border-gray-100 mb-4">
                             <h2 className="text-xl font-bold text-gray-900 flex items-center gap-2">
                                 <Megaphone className="w-5 h-5 text-primary" /> Publicar Novo Comunicado
@@ -251,7 +251,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
                                 />
                             </div>
 
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 <div>
                                     <label className="block text-xs font-bold text-gray-700 uppercase mb-1">Urgência</label>
                                     <select

@@ -106,15 +106,20 @@ export const checkinApi = {
         };
       }
 
-      // 3. Extrair Saldo do Pacote de Sessões (patient_plans ou patient.plan)
-      const activePlan = patient.patient_plans?.[0] || patient.plan || {};
-      const planName = activePlan.name || 'Particular / Avulso';
+      // 3. Extrair Saldo do Pacote de Sessões mais recente (patient_plans ou patient.plan)
+      const sortedPlans = Array.isArray(patient.patient_plans)
+        ? [...patient.patient_plans].sort((a: any, b: any) =>
+            new Date(b.created_at || b.payment_date || 0).getTime() - new Date(a.created_at || a.payment_date || 0).getTime()
+          )
+        : [];
+      const activePlan = sortedPlans[0] || patient.plan || {};
+      const planName = activePlan.name || 'Sem pacote ativo';
       const remainingSessionsBefore = typeof activePlan.remaining_sessions === 'number'
         ? activePlan.remaining_sessions
         : (typeof activePlan.remainingSessions === 'number' ? activePlan.remainingSessions : (typeof patient.plan?.remainingSessions === 'number' ? patient.plan.remainingSessions : 0));
       const totalSessions = typeof activePlan.total_sessions === 'number'
         ? activePlan.total_sessions
-        : (typeof activePlan.totalSessions === 'number' ? activePlan.totalSessions : (typeof patient.plan?.totalSessions === 'number' ? patient.plan.totalSessions : 10));
+        : (typeof activePlan.totalSessions === 'number' ? activePlan.totalSessions : (typeof patient.plan?.totalSessions === 'number' ? patient.plan.totalSessions : 0));
 
       // 4. Buscar Agendamento de Hoje com dados do Profissional
       const today = new Date().toISOString().split('T')[0];

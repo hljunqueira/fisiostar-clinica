@@ -82,13 +82,7 @@ export const QuickPatientModal: React.FC<QuickPatientModalProps> = ({
                 cpf: cpf.trim() || undefined,
                 unitId: unitToSave,
                 agreementId: selectedAgreementId || undefined,
-                status: 'Active',
-                plan: {
-                    name: 'Particular / Avulso',
-                    totalSessions: 0,
-                    remainingSessions: 0,
-                    expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-                }
+                status: 'Active'
             };
 
             const created = await patientsApi.create(newPatientData);
@@ -107,7 +101,7 @@ export const QuickPatientModal: React.FC<QuickPatientModalProps> = ({
         <div className="fixed inset-0 z-[110] flex items-center justify-center p-4" style={{ zIndex: 110 }}>
             <div className="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity" onClick={onClose} />
 
-            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg relative z-10 overflow-hidden animate-fade-in border border-gray-100">
+            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto relative z-10 animate-fade-in border border-gray-100">
                 {/* Header */}
                 <div className="bg-gradient-to-r from-emerald-600 to-teal-700 p-5 text-white flex justify-between items-center">
                     <div className="flex items-center gap-3">

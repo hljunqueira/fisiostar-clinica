@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Palette, Check, RefreshCw, UserCheck, Tag, Bookmark, Eye, Pipette } from 'lucide-react';
 import { SessionStatus, Professional } from '../../types';
+import { specialtiesApi } from '../../src/services/api';
 import toast from 'react-hot-toast';
 
 export type ColorMode = 'status' | 'professional' | 'specialty';
@@ -112,17 +113,32 @@ interface CalendarColorModalProps {
     onClose: () => void;
     professionals: Professional[];
     specialtiesList?: string[];
-    onSaveConfig: (config: ColorConfig) => void;
+    onSaveConfig?: (config: ColorConfig) => void;
+    onSave?: (config: ColorConfig) => void;
 }
 
 export const CalendarColorModal: React.FC<CalendarColorModalProps> = ({
     isOpen,
     onClose,
     professionals,
-    specialtiesList = ['Pilates', 'Fisioterapia', 'RPG', 'Hidroterapia'],
-    onSaveConfig
+    specialtiesList,
+    onSaveConfig,
+    onSave
 }) => {
     const [config, setConfig] = useState<ColorConfig>(getSavedColorConfig());
+    const [activeSpecialties, setActiveSpecialties] = useState<string[]>(specialtiesList || []);
+
+    useEffect(() => {
+        if (specialtiesList && specialtiesList.length > 0) {
+            setActiveSpecialties(specialtiesList);
+        } else if (isOpen) {
+            specialtiesApi.getAll().then(data => {
+                if (data && data.length > 0) {
+                    setActiveSpecialties(data.map(s => s.name));
+                }
+            }).catch(() => {});
+        }
+    }, [specialtiesList, isOpen]);
 
     useEffect(() => {
         if (isOpen) {
@@ -326,7 +342,7 @@ export const CalendarColorModal: React.FC<CalendarColorModalProps> = ({
                             renderItemRow('status', status, status)
                         ))}
 
-                        {config.mode === 'specialty' && specialtiesList.map((spec) => (
+                        {config.mode === 'specialty' && activeSpecialties.map((spec) => (
                             renderItemRow('specialty', spec, spec)
                         ))}
                     </div>
@@ -338,7 +354,7 @@ export const CalendarColorModal: React.FC<CalendarColorModalProps> = ({
                         </div>
 
                         <div className="space-y-2">
-                            {(config.mode === 'professional' ? professionals.slice(0, 2) : config.mode === 'status' ? [SessionStatus.SCHEDULED, SessionStatus.CONFIRMED] : specialtiesList.slice(0, 2)).map((item, idx) => {
+                            {(config.mode === 'professional' ? professionals.slice(0, 2) : config.mode === 'status' ? [SessionStatus.SCHEDULED, SessionStatus.CONFIRMED] : activeSpecialties.slice(0, 2)).map((item, idx) => {
                                 const key = typeof item === 'string' ? item : item.id;
                                 const labelName = typeof item === 'string' ? item : item.name;
 

@@ -15,6 +15,10 @@ interface SessionQuickModalProps {
   agreements?: Agreement[];
   onOpenFullEdit: (session: Session) => void;
   onStatusUpdated?: (updatedSession: Session) => void;
+  onOpenEvolution?: (session: Session, patient?: Patient | null) => void;
+  onOpenEvaluation?: (session: Session, patient?: Patient | null) => void;
+  onOpenClinicalHistory?: (patient: Patient) => void;
+  hidePatientLink?: boolean;
 }
 
 const STATUS_CONFIG: Record<SessionStatus, { label: string; bg: string; text: string; dot: string }> = {
@@ -34,7 +38,11 @@ export const SessionQuickModal: React.FC<SessionQuickModalProps> = ({
   unit,
   agreements = [],
   onOpenFullEdit,
-  onStatusUpdated
+  onStatusUpdated,
+  onOpenEvolution,
+  onOpenEvaluation,
+  onOpenClinicalHistory,
+  hidePatientLink = false
 }) => {
   const navigate = useNavigate();
   const [updatingStatus, setUpdatingStatus] = useState(false);
@@ -98,7 +106,7 @@ export const SessionQuickModal: React.FC<SessionQuickModalProps> = ({
 
       {/* Popover Card */}
       <div 
-        className="relative z-10 bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+        className="relative z-10 bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-md max-h-[90vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-150"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header Clean */}
@@ -133,13 +141,29 @@ export const SessionQuickModal: React.FC<SessionQuickModalProps> = ({
           {/* Paciente - Link Clicável */}
           <div className="flex items-start justify-between py-1.5 border-b border-slate-100/80 bg-blue-50/40 -mx-5 px-5">
             <span className="text-xs font-semibold text-blue-900">Paciente</span>
-            <button
-              onClick={handleNavigateToPatient}
-              className="text-blue-600 hover:text-blue-800 font-bold text-right hover:underline cursor-pointer transition-colors"
-              title="Clique para abrir o histórico e prontuário completo"
-            >
-              {patient?.name || 'Sem nome cadastrado'} →
-            </button>
+            {hidePatientLink && patient && onOpenClinicalHistory ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenClinicalHistory(patient);
+                }}
+                className="text-blue-600 hover:text-blue-800 font-bold text-right hover:underline cursor-pointer transition-colors"
+                title="Abrir histórico clínico do paciente"
+              >
+                {patient.name} →
+              </button>
+            ) : hidePatientLink ? (
+              <span className="font-bold text-slate-900 text-right">{patient?.name || 'Sem nome cadastrado'}</span>
+            ) : (
+              <button
+                onClick={handleNavigateToPatient}
+                className="text-blue-600 hover:text-blue-800 font-bold text-right hover:underline cursor-pointer transition-colors"
+                title="Clique para abrir o histórico e prontuário completo"
+              >
+                {patient?.name || 'Sem nome cadastrado'} →
+              </button>
+            )}
           </div>
 
           {/* Celular / WhatsApp */}
@@ -166,7 +190,7 @@ export const SessionQuickModal: React.FC<SessionQuickModalProps> = ({
           )}
 
           {/* Convênio & Procedimento */}
-          <div className="grid grid-cols-2 gap-3 py-1 border-b border-slate-100/80">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 py-1 border-b border-slate-100/80">
             <div>
               <span className="text-[11px] font-semibold text-slate-400 block uppercase">Convênio / Plano</span>
               <span className="text-xs font-semibold text-slate-800 truncate block">
@@ -206,11 +230,25 @@ export const SessionQuickModal: React.FC<SessionQuickModalProps> = ({
 
           {/* Recorrência / Saldo de Sessões (se houver plano) */}
           {patient?.plan && (
-            <div className="flex items-center justify-between py-1 border-b border-slate-100/80 text-xs">
-              <span className="text-slate-500 font-semibold">Plano do Paciente</span>
-              <span className="font-semibold text-slate-700">
-                {patient.plan.remainingSessions} de {patient.plan.totalSessions} sessões restantes
-              </span>
+            <div className="py-1.5 border-b border-slate-100/80 text-xs space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500 font-semibold">Plano do Paciente</span>
+                <span className="font-semibold text-slate-700">
+                  {patient.plan.remainingSessions} de {patient.plan.totalSessions} sessões restantes
+                </span>
+              </div>
+              {Array.isArray(patient.plan.modalityQuotas) && patient.plan.modalityQuotas.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {patient.plan.modalityQuotas.map((q, idx) => (
+                    <span
+                      key={`${q.modality}-${idx}`}
+                      className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-100"
+                    >
+                      {q.modality}: {q.remainingSessions}/{q.totalSessions}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -221,10 +259,51 @@ export const SessionQuickModal: React.FC<SessionQuickModalProps> = ({
               <p className="whitespace-pre-wrap">{session.notes}</p>
             </div>
           )}
+          {/* Ações Clínicas Rápidas (Portal do Profissional) */}
+          {(onOpenEvolution || onOpenEvaluation || (onOpenClinicalHistory && patient)) && (
+            <div className="pt-2 border-t border-slate-100/80 flex flex-wrap gap-2">
+              {onOpenEvolution && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenEvolution(session, patient);
+                  }}
+                  className="flex-1 min-w-[110px] px-3 py-2 text-xs font-bold text-white bg-teal-600 hover:bg-teal-700 rounded-xl transition-colors cursor-pointer text-center"
+                >
+                  + Evolução
+                </button>
+              )}
+              {onOpenEvaluation && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenEvaluation(session, patient);
+                  }}
+                  className="flex-1 min-w-[110px] px-3 py-2 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl transition-colors cursor-pointer text-center"
+                >
+                  + Avaliação
+                </button>
+              )}
+              {onOpenClinicalHistory && patient && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenClinicalHistory(patient);
+                  }}
+                  className="w-full px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer text-center"
+                >
+                  Ver Histórico Clínico (Avaliações & Evoluções)
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Action Buttons Clean */}
-        <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-100 flex items-center justify-between gap-2">
+        <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => {
@@ -236,13 +315,15 @@ export const SessionQuickModal: React.FC<SessionQuickModalProps> = ({
             Editar Agendamento
           </button>
 
-          <button
-            type="button"
-            onClick={handleNavigateToPatient}
-            className="px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-xs transition-colors cursor-pointer"
-          >
-            Ver Prontuário & Linha do Tempo →
-          </button>
+          {!hidePatientLink && (
+            <button
+              type="button"
+              onClick={handleNavigateToPatient}
+              className="px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-xs transition-colors cursor-pointer"
+            >
+              Ver Prontuário & Linha do Tempo →
+            </button>
+          )}
         </div>
       </div>
     </div>

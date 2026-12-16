@@ -4,6 +4,7 @@ import { useSearchParams } from 'react-router-dom';
 import { Search, Filter, MoreHorizontal, UserPlus, FileText, X, Camera, FileSignature, CheckCircle, Clock, UploadCloud, User, Printer, Check, Phone as PhoneIcon, CreditCard, Save, MapPin, Calendar, Calendar as CalendarIcon, Hash, Edit2, Trash2, XCircle, DollarSign, Sparkles, LayoutGrid, List, ChevronLeft, ChevronRight, Stethoscope, Activity, Scan } from 'lucide-react';
 import { FacialScanModal } from './FacialScanModal';
 import { ConfirmModal } from './ConfirmModal';
+import { PlanTemplateCombobox } from './PlanTemplateCombobox';
 import { PatientDetailView } from './PatientDetailView';
 import { EvaluationModal } from './EvaluationModal';
 import { EvolutionModal } from './EvolutionModal';
@@ -17,9 +18,11 @@ import { maskPhone, maskCpf, maskCep, validateCpf } from '../src/utils/masks';
 import { storageApi } from '../src/services/storage-api';
 import { revenuesApi } from '../src/services/financial-api';
 import toast from 'react-hot-toast';
+import { matchesPatientSearch } from '../src/utils/search';
 import SignatureModal from './SignatureModal';
 import { useAuth } from '../src/contexts/AuthContext';
 import { generateRepeatSessionDates } from '../src/utils/repetition';
+import { inferWeeklyFrequency, calculatePlanEndDate, getLocalTodayIso } from '../src/utils/planCalculations';
 
 // ... (omitted)
 
@@ -56,7 +59,7 @@ const ScheduleSessionModal = ({ onClose, onSave, patient, professionals, units, 
     return (
         <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
             <div className="absolute inset-0 bg-black/40 backdrop-blur-sm transition-opacity" onClick={onClose} />
-            <div className="bg-white rounded-xl shadow-xl w-full max-w-md relative z-10 animate-fade-in p-6">
+            <div className="bg-white rounded-xl shadow-xl w-full max-w-md max-h-[90vh] overflow-y-auto relative z-10 animate-fade-in p-5 sm:p-6">
                 <div className="flex justify-between items-center mb-6">
                     <h3 className="text-xl font-bold text-gray-900">Agendar Sessão</h3>
                     <button onClick={onClose} className="text-gray-400 hover:text-gray-600">
@@ -81,7 +84,7 @@ const ScheduleSessionModal = ({ onClose, onSave, patient, professionals, units, 
                         </div>
                     )}
 
-                    <div className="grid grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div>
                             <label className="block text-sm font-medium text-gray-700 mb-1">Data</label>
                             <input
@@ -263,24 +266,26 @@ const CreatePatientModal = ({ onClose, onSave, currentUnit, planTemplates, initi
         let planData = initialData?.plan;
 
         if (isAvulso) {
-            planData = {
-                name: 'Particular / Avulso',
-                totalSessions: 0,
-                remainingSessions: 0,
-                expiresAt: new Date(new Date().setFullYear(new Date().getFullYear() + 10)).toISOString() // Long expiry
-            };
+            // Paciente avulso não grava plano fantasma em patient_plans
+            planData = undefined;
         } else if (planTemplate) {
-            const expiresAt = new Date();
-            expiresAt.setDate(expiresAt.getDate() + 30);
-
             if (initialData?.plan && initialData.plan.name === planTemplate.name) {
                 planData = initialData.plan;
             } else {
+                const todayIso = getLocalTodayIso();
+                const inferredFreq = inferWeeklyFrequency(planTemplate.name, planTemplate.sessions);
+                const computedExpiry = calculatePlanEndDate({
+                    referenceDate: todayIso,
+                    totalSessions: planTemplate.sessions,
+                    remainingSessions: planTemplate.sessions,
+                    weeklyFrequency: inferredFreq,
+                    planName: planTemplate.name
+                });
                 planData = {
                     name: planTemplate.name,
                     totalSessions: planTemplate.sessions,
                     remainingSessions: planTemplate.sessions,
-                    expiresAt: expiresAt.toISOString()
+                    expiresAt: computedExpiry || undefined
                 };
             }
         }
@@ -657,25 +662,14 @@ const CreatePatientModal = ({ onClose, onSave, currentUnit, planTemplates, initi
                         <div className="bg-blue-50/40 p-5 md:p-6 rounded-2xl border border-blue-100/80">
                             <div>
                                 <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-2">Selecione o Plano ou Modalidade *</label>
-                                <div className="relative">
-                                    <select
-                                        value={selectedPlanId}
-                                        onChange={e => setSelectedPlanId(e.target.value)}
-                                        className="w-full pl-11 pr-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none appearance-none bg-white font-semibold text-sm text-gray-800 shadow-sm"
-                                        required
-                                    >
-                                        <option value="">Selecione...</option>
-                                        <option value="avulso" className="font-bold text-blue-700">✨ Atendimento Avulso / Particular</option>
-                                        <optgroup label="Planos Disponíveis">
-                                            {activePlans.map(plan => (
-                                                <option key={plan.id} value={plan.id}>{plan.name} - {plan.sessions} sessões</option>
-                                            ))}
-                                        </optgroup>
-                                    </select>
-                                    <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none">
-                                        <Hash className="w-4 h-4" />
-                                    </div>
-                                </div>
+                                <PlanTemplateCombobox
+                                    templates={activePlans}
+                                    value={selectedPlanId === 'avulso' ? 'custom' : selectedPlanId}
+                                    allowCustomOption
+                                    customOptionLabel="✨ Atendimento Avulso / Particular"
+                                    placeholder="Buscar plano por nome ou valor (ex.: 190, pilates)..."
+                                    onSelect={(id) => setSelectedPlanId(id === 'custom' ? 'avulso' : id)}
+                                />
                                 <p className="text-xs text-gray-500 mt-2">
                                     Selecione "Avulso" para pacientes que pagam por sessão ou não possuem pacote fechado.
                                 </p>
@@ -775,8 +769,7 @@ const Patients = ({ currentUnit }: { currentUnit: UnitId }) => {
     const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
 
     const filteredPatients = patientsList.filter(patient => {
-        const matchesSearch = patient.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-            (patient.cpf && patient.cpf.includes(searchTerm));
+        const matchesSearch = matchesPatientSearch(patient, searchTerm);
 
         // Filter by unit if not ALL
         const matchesUnit = currentUnit === 'ALL' ? true : patient.unitId === currentUnit;
@@ -851,8 +844,8 @@ const Patients = ({ currentUnit }: { currentUnit: UnitId }) => {
     const handleCreatePatient = async (patientData: Patient) => {
         try {
             if (editingPatient) {
-                await patientsApi.update(patientData.id, patientData);
-                handlePatientUpdated(patientData);
+                const updated = await patientsApi.update(patientData.id, patientData);
+                handlePatientUpdated(updated);
                 toast.success('Paciente atualizado com sucesso!');
             } else {
                 const newPatient = await patientsApi.create(patientData);
@@ -961,7 +954,7 @@ const Patients = ({ currentUnit }: { currentUnit: UnitId }) => {
                     onOpenFacialScan={(p) => setFacialScanPatient(p)}
                     onEdit={(p) => openEditModal(p)}
                     onToggleStatus={(p) => handleToggleStatus(p)}
-                    onDelete={(id) => { setSelectedPatient(null); handleDeletePatient(id); }}
+                    onDelete={(id) => handleDeletePatient(id)}
                     onUpdatePatient={handlePatientUpdated}
                     onRequestConfirm={(config) => setConfirmModal({ ...config, isOpen: true })}
                 />
@@ -1052,11 +1045,11 @@ const Patients = ({ currentUnit }: { currentUnit: UnitId }) => {
                         onChange={e => setSearchTerm(e.target.value)}
                     />
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                     <select
                         value={statusFilter}
                         onChange={(e) => setStatusFilter(e.target.value as any)}
-                        className="input-primary w-auto min-w-[140px]"
+                        className="input-primary flex-1 sm:flex-none sm:w-auto min-w-[130px]"
                     >
                         <option value="All">Todos Status</option>
                         <option value="Active">Ativos</option>
@@ -1065,7 +1058,7 @@ const Patients = ({ currentUnit }: { currentUnit: UnitId }) => {
                     <select
                         value={planFilter}
                         onChange={(e) => setPlanFilter(e.target.value as any)}
-                        className="input-primary w-auto min-w-[140px]"
+                        className="input-primary flex-1 sm:flex-none sm:w-auto min-w-[130px]"
                     >
                         <option value="All">Todos Planos</option>
                         <option value="ActivePlan">Plano Ativo</option>
@@ -1176,9 +1169,29 @@ const Patients = ({ currentUnit }: { currentUnit: UnitId }) => {
                                         </div>
                                     </div>
 
-                                    <div className="pt-3 mt-3 border-t border-gray-100 flex items-center justify-between text-xs text-blue-600 font-semibold group-hover:text-blue-700">
-                                        <span>Ver Prontuário Completo</span>
-                                        <span className="text-blue-400 group-hover:translate-x-1 transition-transform">→</span>
+                                    <div className="pt-3 mt-3 border-t border-gray-100 flex items-center justify-between text-xs">
+                                        <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                                            <button
+                                                type="button"
+                                                onClick={(e) => openEditModal(patient, e)}
+                                                className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg border border-slate-200 transition-colors cursor-pointer"
+                                                title="Editar cadastro do paciente"
+                                            >
+                                                <Edit2 className="w-3.5 h-3.5" />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={(e) => handleDeletePatient(patient.id, e)}
+                                                className="p-1.5 text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-lg border border-slate-200 transition-colors cursor-pointer"
+                                                title="Excluir paciente"
+                                            >
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                            </button>
+                                        </div>
+                                        <div className="text-blue-600 font-semibold group-hover:text-blue-700 flex items-center gap-1">
+                                            <span>Ver Prontuário</span>
+                                            <span className="text-blue-400 group-hover:translate-x-1 transition-transform">→</span>
+                                        </div>
                                     </div>
                                 </div>
                             ))}
@@ -1263,10 +1276,32 @@ const Patients = ({ currentUnit }: { currentUnit: UnitId }) => {
                                                     </span>
                                                 </td>
                                                 <td className="px-6 py-4 text-right">
-                                                    <span className="text-xs font-semibold text-blue-600 group-hover:text-blue-700 flex items-center justify-end gap-1">
-                                                        <span>Ver Prontuário</span>
-                                                        <span className="group-hover:translate-x-0.5 transition-transform">→</span>
-                                                    </span>
+                                                    <div className="flex items-center justify-end gap-2" onClick={(e) => e.stopPropagation()}>
+                                                        <button
+                                                            type="button"
+                                                            onClick={(e) => openEditModal(patient, e)}
+                                                            className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg border border-slate-200 transition-colors cursor-pointer"
+                                                            title="Editar cadastro do paciente"
+                                                        >
+                                                            <Edit2 className="w-3.5 h-3.5" />
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={(e) => handleDeletePatient(patient.id, e)}
+                                                            className="p-1.5 text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-lg border border-slate-200 transition-colors cursor-pointer"
+                                                            title="Excluir paciente"
+                                                        >
+                                                            <Trash2 className="w-3.5 h-3.5" />
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setSelectedPatient(patient)}
+                                                            className="text-xs font-semibold text-blue-600 hover:text-blue-700 flex items-center gap-1 ml-1 cursor-pointer"
+                                                        >
+                                                            <span>Ver Prontuário</span>
+                                                            <span className="transition-transform">→</span>
+                                                        </button>
+                                                    </div>
                                                 </td>
                                             </tr>
                                         ))}

@@ -14,6 +14,7 @@ interface EvolutionModalProps {
     patientId?: string;
     patientName?: string;
     sessionId?: string;
+    professionalId?: string;
     existingEvolution?: PatientEvolution | null;
     currentUnit?: UnitId;
 }
@@ -38,6 +39,7 @@ export const EvolutionModal: React.FC<EvolutionModalProps> = ({
     patientId: initialPatientId,
     patientName: initialPatientName,
     sessionId: initialSessionId,
+    professionalId: initialProfessionalId,
     existingEvolution,
     currentUnit
 }) => {
@@ -47,7 +49,7 @@ export const EvolutionModal: React.FC<EvolutionModalProps> = ({
     // Basic form state
     const [selectedPatientId, setSelectedPatientId] = useState<string>(existingEvolution?.patientId || initialPatientId || '');
     const [selectedSessionId, setSelectedSessionId] = useState<string>(existingEvolution?.sessionId || initialSessionId || '');
-    const [selectedProfessionalId, setSelectedProfessionalId] = useState<string>(existingEvolution?.professionalId || '');
+    const [selectedProfessionalId, setSelectedProfessionalId] = useState<string>(existingEvolution?.professionalId || initialProfessionalId || '');
     const [selectedUnitId, setSelectedUnitId] = useState<string>(existingEvolution?.unitId || (currentUnit && currentUnit !== 'ALL' ? currentUnit : ''));
     const [date, setDate] = useState<string>(existingEvolution?.date || now.toISOString().split('T')[0]);
     const [time, setTime] = useState<string>(existingEvolution?.time || `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`);

@@ -85,23 +85,70 @@ const DayView: React.FC<DayViewProps> = ({ date, sessions, professionals, patien
     const [draggingSession, setDraggingSession] = useState<Session | null>(null);
     const [dragOffset, setDragOffset] = useState({ y: 0 });
 
-    // Get operating hours for this day, or use defaults (7-19)
-    const dayName = getWeekDayName(date);
-    const daySchedule = unit?.operatingHours?.find(oh => oh.day === dayName);
-
-    const startHour = daySchedule?.isOpen && daySchedule.start
-        ? parseInt(daySchedule.start.split(':')[0], 10)
-        : 7;
-    const endHour = daySchedule?.isOpen && daySchedule.end
-        ? parseInt(daySchedule.end.split(':')[0], 10)
-        : 19;
-
-    const hours = Array.from({ length: endHour - startHour + 1 }, (_, i) => i + startHour);
-
     // FIX: Use local date format instead of ISO to avoid timezone issues
     const selectedYMD = formatDateYMD(date);
     const todayYMD = formatDateYMD(new Date());
     const daySessions = sessions.filter(s => s.date === selectedYMD);
+
+    // Get operating hours for this day from unit
+    const dayName = getWeekDayName(date);
+    const daySchedule = unit?.operatingHours?.find(oh => oh.day === dayName);
+
+    let startHour = 23;
+    let endHour = 0;
+
+    if (daySchedule?.isOpen && daySchedule.start && daySchedule.end) {
+        startHour = parseInt(daySchedule.start.split(':')[0], 10);
+        endHour = parseInt(daySchedule.end.split(':')[0], 10);
+    } else if (unit?.operatingHours && unit.operatingHours.length > 0) {
+        for (const oh of unit.operatingHours) {
+            if (oh.isOpen && oh.start && oh.end) {
+                const s = parseInt(oh.start.split(':')[0], 10);
+                const e = parseInt(oh.end.split(':')[0], 10);
+                if (!isNaN(s) && s < startHour) startHour = s;
+                if (!isNaN(e) && e > endHour) endHour = e;
+            }
+        }
+    }
+
+    if (startHour === 23 || endHour === 0) {
+        if (units && units.length > 0) {
+            for (const u of units) {
+                const uDay = u.operatingHours?.find(oh => oh.day === dayName);
+                if (uDay?.isOpen && uDay.start && uDay.end) {
+                    const s = parseInt(uDay.start.split(':')[0], 10);
+                    const e = parseInt(uDay.end.split(':')[0], 10);
+                    if (!isNaN(s) && s < startHour) startHour = s;
+                    if (!isNaN(e) && e > endHour) endHour = e;
+                }
+            }
+        }
+    }
+
+    if (startHour === 23) startHour = 8;
+    if (endHour === 0) endHour = 18;
+
+    // Adaptar dinamicamente para que nenhuma sessão do dia fique fora do grid
+    for (const session of daySessions) {
+        if (session.time) {
+            const sHour = parseInt(session.time.split(':')[0], 10);
+            if (!isNaN(sHour)) {
+                if (sHour < startHour) startHour = sHour;
+                if (sHour >= endHour) endHour = Math.min(23, sHour + 1);
+            }
+        }
+        if (session.endTime) {
+            const eHour = parseInt(session.endTime.split(':')[0], 10);
+            if (!isNaN(eHour) && eHour > endHour) {
+                endHour = Math.min(23, eHour);
+            }
+        }
+    }
+
+    startHour = Math.max(0, startHour);
+    endHour = Math.min(23, Math.max(startHour + 1, endHour));
+
+    const hours = Array.from({ length: endHour - startHour + 1 }, (_, i) => i + startHour);
 
     // FIX: Start from the first hour (no scroll offset)
     useEffect(() => {
@@ -153,22 +200,24 @@ const DayView: React.FC<DayViewProps> = ({ date, sessions, professionals, patien
         if (!draggingSession || !gridRef.current || !onUpdateSession) return;
 
         const gridRect = gridRef.current.getBoundingClientRect();
-        const relativeY = e.clientY - gridRect.top - dragOffset.y + (scrollRef.current?.scrollTop || 0);
+        const relativeY = Math.max(0, e.clientY - gridRect.top - dragOffset.y);
 
-        // Calculate new time based on drop position
-        const totalMinutes = (relativeY / 60) * 60 + startHour * 60;
-        const newHour = Math.floor(totalMinutes / 60);
-        const newMinutes = Math.round((totalMinutes % 60) / 15) * 15; // Snap to 15-minute intervals
+        // Snap seguro a intervalos de 15 min (garante minutos sempre em 00/15/30/45, nunca 60)
+        const minTotal = startHour * 60;
+        const maxTotal = endHour * 60;
+        const snappedTotal = Math.max(minTotal, Math.min(maxTotal, Math.round((startHour * 60 + relativeY) / 15) * 15));
+        const newHour = Math.floor(snappedTotal / 60);
+        const newMinutes = snappedTotal % 60;
+        const newTime = `${newHour.toString().padStart(2, '0')}:${newMinutes.toString().padStart(2, '0')}`;
+        const oldTimeHHMM = (draggingSession.time || '').slice(0, 5);
 
-        // Clamp to valid hours
-        const clampedHour = Math.max(startHour, Math.min(endHour, newHour));
-        const newTime = `${clampedHour.toString().padStart(2, '0')}:${newMinutes.toString().padStart(2, '0')}`;
-
-        if (newTime !== draggingSession.time) {
-            const [h, m] = newTime.split(':').map(Number);
-            const endH = (h + 1) % 24;
-            const newEndTime = `${endH.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
-            onUpdateSession(draggingSession.id, { time: newTime, endTime: newEndTime, duration: 60 });
+        if (newTime !== oldTimeHHMM) {
+            const dur = draggingSession.duration || 60;
+            const endTotal = (newHour * 60 + newMinutes + dur) % (24 * 60);
+            const endH = Math.floor(endTotal / 60);
+            const endM = endTotal % 60;
+            const newEndTime = `${endH.toString().padStart(2, '0')}:${endM.toString().padStart(2, '0')}`;
+            onUpdateSession(draggingSession.id, { time: newTime, endTime: newEndTime, duration: dur });
         }
 
         setDraggingSession(null);
@@ -183,14 +232,18 @@ const DayView: React.FC<DayViewProps> = ({ date, sessions, professionals, patien
             {/* Day Header */}
             <div className="flex items-center justify-center py-2 bg-gray-50 border-b border-gray-200">
                 <span className="text-lg font-semibold text-gray-800 capitalize">{formatDayHeader()}</span>
-                {isClosed && <span className="ml-2 text-xs bg-red-100 text-red-600 px-2 py-0.5 rounded">Fechado</span>}
+                {isClosed && (
+                    <span className="ml-2 text-xs bg-amber-50 text-amber-700 border border-amber-200 px-2 py-0.5 rounded font-medium">
+                        Fechado {daySessions.length > 0 ? `(${daySessions.length} atendimento${daySessions.length > 1 ? 's' : ''})` : ''}
+                    </span>
+                )}
             </div>
 
-            {isClosed ? (
+            {isClosed && daySessions.length === 0 ? (
                 <div className="flex-1 flex items-center justify-center text-gray-400">
                     <div className="text-center">
-                        <XCircle className="w-12 h-12 mx-auto mb-2" />
-                        <p>Unidade fechada neste dia</p>
+                        <XCircle className="w-12 h-12 mx-auto mb-2 text-gray-400" />
+                        <p className="font-medium text-sm">Unidade fechada neste dia</p>
                     </div>
                 </div>
             ) : (
@@ -258,8 +311,9 @@ const DayView: React.FC<DayViewProps> = ({ date, sessions, professionals, patien
                                     const [sessionHour, sessionMin] = session.time.split(':').map(Number);
                                     const topOffset = layout ? layout.top : ((sessionHour - startHour) * 60 + (sessionMin / 60) * 60);
                                     const cardHeight = layout ? `${layout.height}px` : '55px';
-                                    const leftStyle = layout ? `calc(${layout.leftPercent}% + 2px)` : '4px';
-                                    const widthStyle = layout ? `calc(${layout.widthPercent}% - 4px)` : 'calc(100% - 8px)';
+                                    const usableWidthRatio = 0.92;
+                                    const leftStyle = layout ? `calc(${(layout.leftPercent * usableWidthRatio).toFixed(2)}% + 2px)` : '4px';
+                                    const widthStyle = layout ? `calc(${(layout.widthPercent * usableWidthRatio).toFixed(2)}% - 4px)` : 'calc(92% - 8px)';
                                     const zIndex = layout ? layout.zIndex : 10;
                                     const isMultiCol = layout && layout.totalColumns > 1;
 

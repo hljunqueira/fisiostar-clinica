@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { AuditLogItem } from '../../types';
 import { auditApi } from '../../src/services/audit-api';
+import { sanitizeCsvCell } from '../../src/utils/security';
 import {
   ShieldCheck, Search, Filter, Download, Calendar, User, Clock, FileText,
   Eye, X, ArrowRight, Database, AlertCircle, CheckCircle2, ChevronRight, Layers
@@ -48,15 +49,15 @@ export const AuditLogsTab: React.FC = () => {
     const rows = logs.map(l => {
       const changedKeys = l.changedFields ? Object.keys(l.changedFields).join('; ') : '';
       return [
-        new Date(l.createdAt).toLocaleString('pt-BR'),
-        `"${l.userName || 'Sistema'}"`,
-        `"${l.userRole || 'admin'}"`,
-        `"${(l.category || '').toUpperCase()}"`,
-        `"${l.tableName || '-'}"`,
-        `"${l.recordId || '-'}"`,
-        `"${l.action}"`,
-        `"${changedKeys}"`,
-        `"${(l.details || '').replace(/"/g, '""')}"`
+        sanitizeCsvCell(new Date(l.createdAt).toLocaleString('pt-BR')),
+        sanitizeCsvCell(l.userName || 'Sistema'),
+        sanitizeCsvCell(l.userRole || 'admin'),
+        sanitizeCsvCell((l.category || '').toUpperCase()),
+        sanitizeCsvCell(l.tableName || '-'),
+        sanitizeCsvCell(l.recordId || '-'),
+        sanitizeCsvCell(l.action),
+        sanitizeCsvCell(changedKeys),
+        sanitizeCsvCell(l.details || '')
       ];
     });
 
@@ -378,7 +379,7 @@ export const AuditLogsTab: React.FC = () => {
               {detailTab === 'diff' && (
                 <div>
                   {selectedLog.changedFields && Object.keys(selectedLog.changedFields).length > 0 ? (
-                    <div className="border border-gray-200 rounded-xl overflow-hidden shadow-2xs">
+                    <div className="border border-gray-200 rounded-xl overflow-x-auto shadow-2xs">
                       <table className="w-full text-left">
                         <thead className="bg-gray-50 text-[10px] uppercase font-bold text-gray-400 border-b border-gray-100">
                           <tr>

@@ -14,6 +14,7 @@ interface EvaluationModalProps {
     onSave?: (evaluation: PatientEvaluation) => void;
     patientId?: string;
     patientName?: string;
+    professionalId?: string;
     existingEvaluation?: PatientEvaluation | null;
     currentUnit?: UnitId;
 }
@@ -24,6 +25,7 @@ export const EvaluationModal: React.FC<EvaluationModalProps> = ({
     onSave,
     patientId: initialPatientId,
     patientName: initialPatientName,
+    professionalId: initialProfessionalId,
     existingEvaluation,
     currentUnit
 }) => {
@@ -32,7 +34,7 @@ export const EvaluationModal: React.FC<EvaluationModalProps> = ({
 
     // Selection state
     const [selectedPatientId, setSelectedPatientId] = useState<string>(existingEvaluation?.patientId || initialPatientId || '');
-    const [selectedProfessionalId, setSelectedProfessionalId] = useState<string>(existingEvolutionProfessionalId(existingEvaluation));
+    const [selectedProfessionalId, setSelectedProfessionalId] = useState<string>(existingEvolutionProfessionalId(existingEvaluation) || initialProfessionalId || '');
     const [selectedUnitId, setSelectedUnitId] = useState<string>(existingEvaluation?.unitId || (currentUnit && currentUnit !== 'ALL' ? currentUnit : ''));
     const [date, setDate] = useState<string>(existingEvaluation?.date || now.toISOString().split('T')[0]);
     const [specialty, setSpecialty] = useState<string>(existingEvaluation?.specialty || 'Fisioterapia Geral');

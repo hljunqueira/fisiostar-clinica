@@ -19,6 +19,7 @@ import { UnitId, Announcement, Patient, Session, Revenue } from '../types';
 import { patientsApi, sessionsApi } from '../src/services/api';
 import { revenuesApi } from '../src/services/financial-api';
 import { ConfirmModal } from './ConfirmModal';
+import { getPlanRenewalStatus, formatIsoToBr } from '../src/utils/planCalculations';
 
 interface DashboardProps {
   currentUnit: UnitId;
@@ -119,15 +120,23 @@ const Dashboard: React.FC<DashboardProps> = ({
     return { name: dayName, sessions: count };
   });
 
-  // Get patients with remaining sessions, sorted by expiration
+  // Pacientes com plano real, priorizados por SALDO restante (saldo manda na renovação/cobrança)
   const patientsWithPlans = filteredPatients
-    .filter(p => p.plan && p.plan.remainingSessions !== undefined)
+    .map(p => ({ patient: p, renewal: getPlanRenewalStatus(p.plan) }))
+    .filter(item => item.renewal.state !== 'none')
     .sort((a, b) => {
-      const dateA = new Date(a.plan!.expiresAt).getTime();
-      const dateB = new Date(b.plan!.expiresAt).getTime();
-      return dateA - dateB;
+      const priority: Record<string, number> = {
+        needs_renewal: 0,
+        ending_soon: 1,
+        extended_balance: 2,
+        active: 3,
+        none: 4
+      };
+      const diff = (priority[a.renewal.state] ?? 4) - (priority[b.renewal.state] ?? 4);
+      if (diff !== 0) return diff;
+      return a.renewal.remainingSessions - b.renewal.remainingSessions;
     })
-    .slice(0, 7); // Show top 7
+    .slice(0, 7);
 
   const handleNewSession = () => {
     navigate('/agenda?action=new');
@@ -278,18 +287,21 @@ const Dashboard: React.FC<DashboardProps> = ({
               Sessões Restantes
             </h3>
             <div className="flex-1 overflow-y-auto space-y-3 max-h-80 pr-1 custom-scrollbar">
-              {patientsWithPlans.map(patient => {
-                const isExpired = new Date(patient.plan!.expiresAt) < new Date();
-                const expiresSoon = new Date(patient.plan!.expiresAt) < new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-                const expDateFormatted = new Date(patient.plan!.expiresAt).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+              {patientsWithPlans.map(({ patient, renewal }) => {
+                const isNeedsRenewal = renewal.state === 'needs_renewal';
+                const isEndingSoon = renewal.state === 'ending_soon';
+                const isExtendedBalance = renewal.state === 'extended_balance';
+                const expDateFormatted = patient.plan?.expiresAt ? formatIsoToBr(patient.plan.expiresAt) : '';
 
                 return (
-                  <div key={patient.id} className={`p-3 rounded-lg border flex items-center justify-between transition-colors hover:bg-gray-50 ${isExpired ? 'bg-red-50/50 border-red-100' :
-                    expiresSoon ? 'bg-orange-50/50 border-orange-100' :
+                  <div key={patient.id} className={`p-3 rounded-lg border flex items-center justify-between transition-colors hover:bg-gray-50 ${
+                    isNeedsRenewal ? 'bg-red-50/50 border-red-100' :
+                    isEndingSoon ? 'bg-orange-50/50 border-orange-100' :
+                    isExtendedBalance ? 'bg-blue-50/40 border-blue-100' :
                       'bg-white border-gray-100'
                     }`}>
                     <div className="flex items-center gap-3">
-                      <div className={`w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold ${isExpired ? 'bg-red-100 text-red-600' : 'bg-blue-100 text-blue-600'}`}>
+                      <div className={`w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold ${isNeedsRenewal ? 'bg-red-100 text-red-600' : 'bg-blue-100 text-blue-600'}`}>
                         {patient.photoUrl ? (
                           <img src={patient.photoUrl} alt={patient.name} className="w-full h-full rounded-full object-cover" />
                         ) : (
@@ -303,21 +315,32 @@ const Dashboard: React.FC<DashboardProps> = ({
                     </div>
 
                     <div className="text-right">
-                      <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${patient.plan!.remainingSessions === 0 ? 'bg-gray-100 text-gray-600' : 'bg-blue-50 text-blue-700'
+                      <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${
+                        isNeedsRenewal ? 'bg-red-100 text-red-700' :
+                        isEndingSoon ? 'bg-orange-100 text-orange-700' :
+                        'bg-blue-50 text-blue-700'
                         }`}>
-                        {patient.plan!.remainingSessions} restantes
+                        {renewal.remainingSessions} restantes
                       </span>
                       <div className="mt-1">
-                        {isExpired ? (
+                        {isNeedsRenewal ? (
                           <span className="text-[10px] text-red-600 font-medium flex items-center justify-end gap-1">
                             <AlertTriangle className="h-3 w-3" />
-                            Expirado
+                            Saldo encerrado • Renovar
                           </span>
-                        ) : (
-                          <span className={`text-[10px] block ${expiresSoon ? 'text-orange-600 font-medium' : 'text-gray-400'}`}>
-                            Vence: {expDateFormatted}
+                        ) : isEndingSoon ? (
+                          <span className="text-[10px] block text-orange-600 font-medium">
+                            {renewal.label}
                           </span>
-                        )}
+                        ) : isExtendedBalance ? (
+                          <span className="text-[10px] block text-blue-700 font-medium" title="Data prevista passou, mas paciente ainda possui sessões pagas (atestado/reposição/recesso)">
+                            Com saldo • Reposição
+                          </span>
+                        ) : expDateFormatted ? (
+                          <span className="text-[10px] block text-gray-400">
+                            Previsão: {expDateFormatted}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                   </div>
@@ -379,7 +402,7 @@ const Dashboard: React.FC<DashboardProps> = ({
       {/* Add Announcement Modal */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-fade-in">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-100 space-y-4">
+          <div className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 shadow-2xl border border-gray-100 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-bold text-base text-gray-900 flex items-center gap-2">
                 <Megaphone className="w-5 h-5 text-orange-500" />

@@ -814,7 +814,7 @@ export const InternalChat: React.FC<InternalChatProps> = ({ currentUnit, current
             onClick={() => setIsNewChannelModalOpen(false)}
           />
 
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md relative z-10 overflow-hidden border border-gray-100 animate-fade-in">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto relative z-10 border border-gray-100 animate-fade-in">
             <div className="p-5 border-b border-gray-100 bg-gray-50/70 flex justify-between items-center">
               <h3 className="font-bold text-base text-gray-900 flex items-center gap-2">
                 <Hash className="w-5 h-5 text-primary" />
@@ -921,7 +921,7 @@ export const InternalChat: React.FC<InternalChatProps> = ({ currentUnit, current
             onClick={() => setIsEditChannelModalOpen(false)}
           />
 
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md relative z-10 overflow-hidden border border-gray-100 animate-fade-in">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto relative z-10 border border-gray-100 animate-fade-in">
             <div className="p-5 border-b border-gray-100 bg-gray-50/70 flex justify-between items-center">
               <h3 className="font-bold text-base text-gray-900 flex items-center gap-2">
                 <Pencil className="w-5 h-5 text-primary" />
@@ -1102,7 +1102,7 @@ export const InternalChat: React.FC<InternalChatProps> = ({ currentUnit, current
             onClick={() => setIsDeleteModalOpen(false)}
           />
 
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md relative z-10 overflow-hidden border border-gray-100 animate-fade-in p-6 text-center space-y-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto relative z-10 border border-gray-100 animate-fade-in p-5 sm:p-6 text-center space-y-4">
             <div className="w-12 h-12 rounded-full bg-red-100 text-red-600 flex items-center justify-center mx-auto">
               <Trash2 className="w-6 h-6" />
             </div>

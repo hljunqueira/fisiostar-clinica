@@ -5,6 +5,36 @@ import { Unit } from '../types';
 import { unitsApi } from '../src/services/api';
 import toast from 'react-hot-toast';
 
+const WEEK_DAYS: { day: 'monday' | 'tuesday' | 'wednesday' | 'thursday' | 'friday' | 'saturday' | 'sunday'; label: string }[] = [
+    { day: 'monday', label: 'Segunda-feira' },
+    { day: 'tuesday', label: 'Terça-feira' },
+    { day: 'wednesday', label: 'Quarta-feira' },
+    { day: 'thursday', label: 'Quinta-feira' },
+    { day: 'friday', label: 'Sexta-feira' },
+    { day: 'saturday', label: 'Sábado' },
+    { day: 'sunday', label: 'Domingo' }
+];
+
+function buildOperatingHoursFromUnit(existingHours?: any[]): any[] {
+    return WEEK_DAYS.map(({ day }) => {
+        const found = existingHours?.find((h: any) => h.day === day);
+        if (found) {
+            return {
+                day,
+                isOpen: Boolean(found.isOpen),
+                start: found.start ? String(found.start).substring(0, 5) : '08:00',
+                end: found.end ? String(found.end).substring(0, 5) : (day === 'saturday' ? '12:00' : '18:00')
+            };
+        }
+        return {
+            day,
+            isOpen: day !== 'sunday',
+            start: '08:00',
+            end: day === 'saturday' ? '12:00' : '18:00'
+        };
+    });
+}
+
 const Units: React.FC = () => {
     const [units, setUnits] = useState<Unit[]>([]);
     const [loading, setLoading] = useState(true);
@@ -32,7 +62,9 @@ const Units: React.FC = () => {
     // --- Handlers for Editing ---
 
     const handleEditClick = (unit: Unit) => {
-        setEditingUnit(JSON.parse(JSON.stringify(unit)));
+        const cloned: Unit = JSON.parse(JSON.stringify(unit));
+        cloned.operatingHours = buildOperatingHoursFromUnit(cloned.operatingHours);
+        setEditingUnit(cloned);
         setIsCreating(false);
         setIsEditModalOpen(true);
     };
@@ -45,15 +77,7 @@ const Units: React.FC = () => {
             specialties: [],
             hasPool: false,
             isActive: true,
-            operatingHours: [
-                { day: 'monday', isOpen: true, start: '08:00', end: '18:00' },
-                { day: 'tuesday', isOpen: true, start: '08:00', end: '18:00' },
-                { day: 'wednesday', isOpen: true, start: '08:00', end: '18:00' },
-                { day: 'thursday', isOpen: true, start: '08:00', end: '18:00' },
-                { day: 'friday', isOpen: true, start: '08:00', end: '18:00' },
-                { day: 'saturday', isOpen: true, start: '08:00', end: '12:00' },
-                { day: 'sunday', isOpen: false, start: '00:00', end: '00:00' },
-            ],
+            operatingHours: buildOperatingHoursFromUnit([]),
             holidays: []
         });
         setIsCreating(true);
@@ -83,7 +107,10 @@ const Units: React.FC = () => {
 
     const handleUpdateHour = (day: string, field: 'start' | 'end' | 'isOpen', value: any) => {
         if (!editingUnit) return;
-        const newHours = editingUnit.operatingHours?.map(h => {
+        const currentHours = editingUnit.operatingHours && editingUnit.operatingHours.length > 0
+            ? editingUnit.operatingHours
+            : buildOperatingHoursFromUnit([]);
+        const newHours = currentHours.map(h => {
             if (h.day !== day) return h;
             return { ...h, [field]: value };
         });
@@ -95,16 +122,8 @@ const Units: React.FC = () => {
         const name = prompt("Nome do feriado:");
         const date = prompt("Data (YYYY-MM-DD):");
         if (name && date) {
-            // Note: In a real app we might want to interact with the API to create the holiday immediately or batch it.
-            // Based on api.ts, update(unit) doesn't seem to update nested holidays deeply, but let's assume for now 
-            // the implementation or future implementation handles it, or it will just update local state until we reload.
-            // Actually, looking at api.ts `update` method, it only updates basic fields. 
-            // We might need to implement holiday management later, but let's keep the UI state logic for now.
             const newHolidays = [...(editingUnit.holidays || []), { id: `new_${Date.now()}`, date, name }];
             setEditingUnit({ ...editingUnit, holidays: newHolidays });
-
-            // TODO: Implement dedicated API endpoint for adding holidays if `unitsApi.update` doesn't handle relation updates.
-            toast('Lembrete: A edição de feriados pode não persistir se a API não suportar atualização aninhada.', { icon: '⚠️' });
         }
     };
 
@@ -169,17 +188,27 @@ const Units: React.FC = () => {
                             </div>
                         </div>
 
-                        {/* Features */}
-                        <div className="border-t border-gray-100 pt-4 flex gap-4 text-sm text-gray-600">
-                            {unit.hasPool && (
-                                <div className="flex items-center gap-1.5 text-blue-600 font-medium">
-                                    <CheckCircle className="w-4 h-4" />
-                                    <span>Piscina (Hidro)</span>
+                        {/* Features & Real Hours */}
+                        <div className="border-t border-gray-100 pt-4 space-y-2 text-sm text-gray-600">
+                            <div className="flex items-center justify-between text-xs">
+                                <div className="flex items-center gap-1.5 text-gray-700 font-medium">
+                                    <Clock className="w-3.5 h-3.5 text-blue-600" />
+                                    <span>
+                                        {(() => {
+                                            const openHours = unit.operatingHours?.filter(h => h.isOpen) || [];
+                                            if (openHours.length === 0) return 'Horários a configurar';
+                                            const starts = openHours.map(h => h.start).filter(Boolean).sort();
+                                            const ends = openHours.map(h => h.end).filter(Boolean).sort();
+                                            return `${openHours.length} dias ativos • ${starts[0] || '08:00'} às ${ends[ends.length - 1] || '18:00'}`;
+                                        })()}
+                                    </span>
                                 </div>
-                            )}
-                            <div className="flex items-center gap-1.5">
-                                <Phone className="w-4 h-4" />
-                                <span>(48) 3333-0000</span>
+                                {unit.hasPool && (
+                                    <div className="flex items-center gap-1 text-blue-600 font-medium">
+                                        <CheckCircle className="w-3.5 h-3.5" />
+                                        <span>Piscina (Hidro)</span>
+                                    </div>
+                                )}
                             </div>
                         </div>
 
@@ -269,43 +298,40 @@ const Units: React.FC = () => {
                                         <Clock className="w-5 h-5 text-blue-600" />
                                         Horário de Funcionamento
                                     </h3>
-                                    <div className="space-y-3">
-                                        {editingUnit.operatingHours?.map((schedule, index) => (
-                                            <div key={schedule.day || index} className="flex items-center justify-between bg-white p-2 rounded border border-gray-200">
-                                                <div className="flex items-center gap-3 w-32">
-                                                    <input
-                                                        type="checkbox"
-                                                        checked={schedule.isOpen}
-                                                        onChange={(e) => handleUpdateHour(schedule.day, 'isOpen', e.target.checked)}
-                                                        className="w-4 h-4 text-blue-600 rounded"
-                                                    />
-                                                    <span className="text-sm font-medium capitalize text-gray-700">{
-                                                        schedule.day === 'monday' ? 'Segunda' :
-                                                            schedule.day === 'tuesday' ? 'Terça' :
-                                                                schedule.day === 'wednesday' ? 'Quarta' :
-                                                                    schedule.day === 'thursday' ? 'Quinta' :
-                                                                        schedule.day === 'friday' ? 'Sexta' :
-                                                                            schedule.day === 'saturday' ? 'Sábado' : 'Domingo'
-                                                    }</span>
-                                                </div>
+                                    <div className="space-y-2.5">
+                                        {(editingUnit.operatingHours || []).map((schedule, index) => {
+                                            const dayInfo = WEEK_DAYS.find(w => w.day === schedule.day);
+                                            const dayLabel = dayInfo ? dayInfo.label : schedule.day;
+                                            return (
+                                                <div key={schedule.day || index} className={`flex items-center justify-between p-2.5 rounded-lg border transition-colors ${schedule.isOpen ? 'bg-white border-gray-200' : 'bg-gray-100/60 border-gray-200/60 opacity-60'}`}>
+                                                    <label className="flex items-center gap-3 w-36 cursor-pointer select-none">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={schedule.isOpen}
+                                                            onChange={(e) => handleUpdateHour(schedule.day, 'isOpen', e.target.checked)}
+                                                            className="w-4 h-4 text-blue-600 rounded cursor-pointer"
+                                                        />
+                                                        <span className="text-xs font-bold text-gray-800">{dayLabel}</span>
+                                                    </label>
 
-                                                <div className={`flex items-center gap-2 ${!schedule.isOpen ? 'opacity-40 pointer-events-none' : ''}`}>
-                                                    <input
-                                                        type="time"
-                                                        value={schedule.start}
-                                                        onChange={(e) => handleUpdateHour(schedule.day, 'start', e.target.value)}
-                                                        className="px-2 py-1 border border-gray-200 rounded text-sm bg-white text-gray-900"
-                                                    />
-                                                    <span className="text-gray-400">-</span>
-                                                    <input
-                                                        type="time"
-                                                        value={schedule.end}
-                                                        onChange={(e) => handleUpdateHour(schedule.day, 'end', e.target.value)}
-                                                        className="px-2 py-1 border border-gray-200 rounded text-sm bg-white text-gray-900"
-                                                    />
+                                                    <div className={`flex items-center gap-2 ${!schedule.isOpen ? 'opacity-40 pointer-events-none' : ''}`}>
+                                                        <input
+                                                            type="time"
+                                                            value={schedule.start || '08:00'}
+                                                            onChange={(e) => handleUpdateHour(schedule.day, 'start', e.target.value)}
+                                                            className="px-2.5 py-1.5 border border-gray-200 rounded text-xs font-mono font-bold bg-white text-gray-900"
+                                                        />
+                                                        <span className="text-gray-400 text-xs">às</span>
+                                                        <input
+                                                            type="time"
+                                                            value={schedule.end || '18:00'}
+                                                            onChange={(e) => handleUpdateHour(schedule.day, 'end', e.target.value)}
+                                                            className="px-2.5 py-1.5 border border-gray-200 rounded text-xs font-mono font-bold bg-white text-gray-900"
+                                                        />
+                                                    </div>
                                                 </div>
-                                            </div>
-                                        ))}
+                                            );
+                                        })}
                                     </div>
                                 </div>
 

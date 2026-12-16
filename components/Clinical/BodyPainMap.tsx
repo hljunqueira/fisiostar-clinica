@@ -157,7 +157,7 @@ export const BodyPainMap: React.FC<BodyPainMapProps> = ({
                                             <span className="text-amber-400 font-semibold">{evaStyle.label}</span>
                                         </div>
 
-                                        <div className="grid grid-cols-6 gap-1 mb-2">
+                                        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 mb-2">
                                             {[0, 2, 4, 6, 8, 10].map(val => (
                                                 <button
                                                     key={val}

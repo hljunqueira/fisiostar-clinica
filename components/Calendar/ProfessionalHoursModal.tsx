@@ -1,33 +1,38 @@
 import React, { useState, useEffect } from 'react';
-import { Professional, WeekDay, DaySchedule } from '../../types';
-import { X, Clock, User } from 'lucide-react';
+import { Professional, WeekDay, DaySchedule, Unit } from '../../types';
+import { unitsApi } from '../../src/services/api';
+import { X, Clock, User, Building2 } from 'lucide-react';
 
 interface ProfessionalHoursModalProps {
   isOpen: boolean;
   onClose: () => void;
   professionals: Professional[];
   initialProfessionalId?: string;
+  unit?: Unit | null;
 }
 
 const WEEK_DAYS: { key: WeekDay; label: string }[] = [
-  { key: 'sunday', label: 'Domingo' },
   { key: 'monday', label: 'Segunda' },
   { key: 'tuesday', label: 'Terça' },
   { key: 'wednesday', label: 'Quarta' },
   { key: 'thursday', label: 'Quinta' },
   { key: 'friday', label: 'Sexta' },
-  { key: 'saturday', label: 'Sábado' }
+  { key: 'saturday', label: 'Sábado' },
+  { key: 'sunday', label: 'Domingo' }
 ];
 
 export const ProfessionalHoursModal: React.FC<ProfessionalHoursModalProps> = ({
   isOpen,
   onClose,
   professionals,
-  initialProfessionalId
+  initialProfessionalId,
+  unit
 }) => {
   const [selectedProfessionalId, setSelectedProfessionalId] = useState<string>(
     initialProfessionalId || (professionals[0]?.id || '')
   );
+  const [units, setUnits] = useState<Unit[]>([]);
+  const [selectedUnitId, setSelectedUnitId] = useState<string>(unit?.id || '');
 
   useEffect(() => {
     if (initialProfessionalId) {
@@ -37,23 +42,32 @@ export const ProfessionalHoursModal: React.FC<ProfessionalHoursModalProps> = ({
     }
   }, [initialProfessionalId, professionals]);
 
+  useEffect(() => {
+    unitsApi.getAll().then(data => {
+      setUnits(data);
+      if (!selectedUnitId && data.length > 0) {
+        setSelectedUnitId(data[0].id);
+      }
+    }).catch(err => console.error('Erro ao carregar unidades:', err));
+  }, []);
+
   if (!isOpen) return null;
 
   const selectedProfessional =
     professionals.find((p) => p.id === selectedProfessionalId) || professionals[0];
 
-  // Helper para obter escala do dia (padrão de expediente da clínica ou personalizado)
+  const activeUnit = units.find(u => u.id === selectedUnitId) || unit || units[0];
+
+  // Helper para obter escala real da unidade selecionada a partir do banco
   const getDaySchedule = (day: WeekDay): { work: string; breakTime: string } => {
-    // Se for domingo, padrão sem expediente
-    if (day === 'sunday') {
+    const oh = activeUnit?.operatingHours?.find(h => h.day === day);
+    if (!oh || !oh.isOpen) {
       return { work: 'Sem expediente', breakTime: 'Sem intervalo' };
     }
-    // Se for sábado, padrão 08:00 às 12:00
-    if (day === 'saturday') {
-      return { work: '08:00 às 12:00', breakTime: 'Sem intervalo' };
-    }
-    // Dias úteis: 08:00 às 18:00 ou 06:00 às 23:30
-    return { work: '08:00 às 18:00', breakTime: '12:00 às 13:00' };
+    return {
+      work: `${oh.start} às ${oh.end}`,
+      breakTime: 'Conforme escala'
+    };
   };
 
   return (
@@ -76,22 +90,41 @@ export const ProfessionalHoursModal: React.FC<ProfessionalHoursModalProps> = ({
 
         {/* Content */}
         <div className="p-6 overflow-y-auto space-y-5">
-          {/* Seletor de Profissional */}
-          <div>
-            <label className="block text-xs font-bold text-gray-700 mb-1">
-              Profissional:
-            </label>
-            <select
-              value={selectedProfessionalId}
-              onChange={(e) => setSelectedProfessionalId(e.target.value)}
-              className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-800 outline-none focus:ring-2 focus:ring-primary cursor-pointer"
-            >
-              {professionals.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.specialty})
-                </option>
-              ))}
-            </select>
+          {/* Seletores: Profissional e Unidade Real */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-bold text-gray-700 mb-1">
+                Profissional:
+              </label>
+              <select
+                value={selectedProfessionalId}
+                onChange={(e) => setSelectedProfessionalId(e.target.value)}
+                className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-800 outline-none focus:ring-2 focus:ring-primary cursor-pointer"
+              >
+                {professionals.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.specialty})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-gray-700 mb-1">
+                Unidade (Horários Reais do Banco):
+              </label>
+              <select
+                value={selectedUnitId}
+                onChange={(e) => setSelectedUnitId(e.target.value)}
+                className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-800 outline-none focus:ring-2 focus:ring-primary cursor-pointer"
+              >
+                {units.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.name} - {u.city}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {/* Tabela de Horários */}

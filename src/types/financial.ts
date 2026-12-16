@@ -4,7 +4,7 @@ export interface PaymentAuditPackage {
     packageId: string;
     patientId?: string;
     patientName: string;
-    packageName: string; // Ex: '10S - 10 Sessões', '8S - 8 Sessões', '4S - 4 Sessões'
+    packageName: string;
     totalSessions: number;
     paymentDate: string;
     price: number;
@@ -13,6 +13,8 @@ export interface PaymentAuditPackage {
     cardFeeAmount: number;
     netAmountAfterCard: number;
     verified: boolean;
+    professionalId?: string | null;
+    linkSource?: 'direct' | 'agenda' | 'unassigned';
     notes?: string;
 }
 
@@ -152,6 +154,7 @@ export interface Revenue {
     unitId: string;
     patientId?: string;
     patientPlanId?: string;
+    professionalId?: string;
     category: RevenueCategory;
     description: string;
     amount: number;
@@ -170,6 +173,7 @@ export interface CreateRevenue {
     unitId: string;
     patientId?: string;
     patientPlanId?: string;
+    professionalId?: string;
     category: RevenueCategory;
     description: string;
     amount: number;
@@ -187,5 +191,63 @@ export interface RevenueFilters {
     startDate?: string;
     endDate?: string;
     received?: boolean;
+}
+
+export interface ClientAttendanceRecord {
+    patientId: string;
+    patientName: string;
+    serviceName: string;
+    dates: string[];
+    attendanceCount: number;
+    planId?: string;
+    planName?: string;
+    packageTotalSessions: number;
+    packageRemainingSessions: number;
+    monthlyPrice: number;
+    pricePerSession: number;
+    grossTotal: number;
+    commissionRate: number;
+    commissionEarned: number;
+    clinicRetained: number;
+    sessionIds: string[];
+    notes?: string;
+}
+
+export interface ServiceGroupRecord {
+    serviceName: string;
+    commissionRate: number;
+    clients: ClientAttendanceRecord[];
+    totalAttendances: number;
+    totalGross: number;
+    totalCommission: number;
+    totalClinicRetained: number;
+}
+
+export interface EvaluationRecord {
+    sessionId: string;
+    patientId: string;
+    patientName: string;
+    date: string;
+    price: number;
+    commissionRate: number;
+    commissionEarned: number;
+    clinicRetained: number;
+}
+
+export interface ProfessionalPayrollSummary {
+    professionalId: string;
+    professionalName: string;
+    periodStart: string;
+    periodEnd: string;
+    serviceGroups: ServiceGroupRecord[];
+    evaluations: EvaluationRecord[];
+    baseSalary: number;
+    coordinationBonus: number;
+    proLabore: number;
+    totalProductionGross: number;
+    totalCommissionEarned: number;
+    totalClinicRetained: number;
+    totalAdvances: number;
+    netAmountToPay: number;
 }
 

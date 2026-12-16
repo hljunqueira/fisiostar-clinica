@@ -236,7 +236,7 @@ export const RoomsSettingsTab: React.FC = () => {
             onClick={() => setIsModalOpen(false)}
           />
 
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md relative z-10 overflow-hidden animate-fade-in border border-gray-100">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto relative z-10 animate-fade-in border border-gray-100">
             <div className="p-5 border-b border-gray-100 bg-gray-50/70 flex justify-between items-center">
               <h3 className="font-bold text-base text-gray-900 flex items-center gap-2">
                 <DoorClosed className="w-5 h-5 text-primary" />

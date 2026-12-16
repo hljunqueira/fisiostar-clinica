@@ -101,27 +101,36 @@ const Sidebar = ({
     { icon: <MessageSquare className="w-5 h-5" />, label: 'Chat Interno', path: '/chat', permission: 'access_internal_chat' },
   ];
 
-  // Filter links based on the current user's role permissions
+  // Filter links based on the current user's effective permissions (zero email hardcodes)
   const userPermissions = permissions[userRole] || [];
   const dashboardPermissions: PermissionKey[] = [
     'view_dashboard',
     'view_secretary_dashboard',
     'view_manager_dashboard',
-    'view_financial_dashboard',
-    'access_professional_portal'
+    'view_financial_dashboard'
   ];
+
+  const hasManagementDashboard = userPermissions.some(p => dashboardPermissions.includes(p));
+  const hasPortalAccess = userPermissions.includes('access_professional_portal');
 
   const allowedLinks = allLinks.filter(link => {
     if (link.path === '/') {
-      return userPermissions.some(p => dashboardPermissions.includes(p));
+      return hasManagementDashboard;
     }
-    // Links do portal clínico pessoal (Meu Portal, Minha Agenda, Minha Produção)
-    // são exibidos exclusivamente para o perfil de profissional:
     if (link.permission === 'access_professional_portal') {
-      return userRole === 'professional';
+      return hasPortalAccess;
     }
     return userPermissions.includes(link.permission);
   });
+
+  // Para perfis híbridos (ex.: sócio/dono que também atende), separa visualmente o bloco 'Meu Atendimento'
+  const isHybridProfile = hasManagementDashboard && hasPortalAccess;
+  const primaryLinks = isHybridProfile
+    ? allowedLinks.filter(l => l.permission !== 'access_professional_portal')
+    : allowedLinks;
+  const personalPortalLinks = isHybridProfile
+    ? allowedLinks.filter(l => l.permission === 'access_professional_portal')
+    : [];
 
   return (
     <>
@@ -164,10 +173,11 @@ const Sidebar = ({
           {!isCollapsed && (
             <p className="px-3 text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">Menu Principal</p>
           )}
-          {allowedLinks.map(link => (
+          {primaryLinks.map(link => (
             <NavLink
               key={link.path}
               to={link.path}
+              end={link.path === '/' || link.path === '/meu-portal'}
               title={isCollapsed ? link.label : undefined}
               onClick={() => window.innerWidth < 768 && onClose()}
               className={({ isActive }) =>
@@ -180,6 +190,31 @@ const Sidebar = ({
               {!isCollapsed && <span className="truncate">{link.label}</span>}
             </NavLink>
           ))}
+
+          {personalPortalLinks.length > 0 && (
+            <div className="pt-3 mt-3 border-t border-gray-100 space-y-1">
+              {!isCollapsed && (
+                <p className="px-3 text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">Meu Atendimento</p>
+              )}
+              {personalPortalLinks.map(link => (
+                <NavLink
+                  key={link.path}
+                  to={link.path}
+                  end={link.path === '/meu-portal'}
+                  title={isCollapsed ? link.label : undefined}
+                  onClick={() => window.innerWidth < 768 && onClose()}
+                  className={({ isActive }) =>
+                    `group flex items-center ${isCollapsed ? 'justify-center py-2.5 px-0' : 'gap-3 px-3 py-2.5'} rounded-lg text-xs font-medium transition-all duration-200 border-l-[3px] ${isActive
+                      ? 'bg-primary/5 text-primary border-primary shadow-sm'
+                      : 'text-secondary border-transparent hover:bg-gray-50 hover:text-gray-900'}`
+                  }
+                >
+                  {link.icon}
+                  {!isCollapsed && <span className="truncate">{link.label}</span>}
+                </NavLink>
+              ))}
+            </div>
+          )}
         </nav>
 
         {/* Footer */}
@@ -370,7 +405,7 @@ const Layout: React.FC<LayoutProps> = ({
 
               {/* Dropdown de Seleção de Unidade */}
               {isUnitMenuOpen && (
-                <div className="absolute left-0 top-full mt-2 w-64 bg-white rounded-2xl shadow-2xl border border-gray-200/80 py-2 z-[60] animate-in fade-in slide-in-from-top-2 duration-150">
+                <div className="absolute left-0 top-full mt-2 w-64 max-w-[calc(100vw-1.5rem)] bg-white rounded-2xl shadow-2xl border border-gray-200/80 py-2 z-[60] animate-in fade-in slide-in-from-top-2 duration-150">
                   <div className="px-4 py-2 border-b border-gray-100 bg-gray-50/50 rounded-t-2xl">
                     <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Alternar Unidade</p>
                   </div>
@@ -503,6 +538,16 @@ const Layout: React.FC<LayoutProps> = ({
                   >
                     <User className="w-4 h-4 text-primary" /> Editar Perfil & Foto
                   </button>
+                  <div className="my-1 border-t border-gray-100" />
+                  <button
+                    onClick={() => {
+                      setIsProfileMenuOpen(false);
+                      onLogout();
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs sm:text-sm hover:bg-red-50 rounded-lg flex items-center gap-2.5 text-red-600 font-semibold transition-colors"
+                  >
+                    <LogOut className="w-4 h-4 text-red-500" /> Sair do Sistema
+                  </button>
                 </div>
               </div>
             )}
@@ -587,13 +632,19 @@ const AppContent: React.FC = () => {
   const [currentProfessional, setCurrentProfessional] = useState<Professional | null>(null);
 
   useEffect(() => {
-    if (role === 'professional' && systemUser?.name) {
+    const effectivePerms = systemUser ? getUserEffectivePermissions(systemUser) : [];
+    const needsProfessionalProfile = role === 'professional' || effectivePerms.includes('access_professional_portal');
+    if (needsProfessionalProfile && (systemUser?.email || systemUser?.name)) {
       professionalsApi.getAll().then(profs => {
-        const found = profs.find(p => p.name.trim().toLowerCase() === systemUser.name.trim().toLowerCase());
+        const emailNorm = systemUser.email?.trim().toLowerCase();
+        const nameNorm = systemUser.name?.trim().toLowerCase();
+        const found =
+          (emailNorm ? profs.find(p => p.email?.trim().toLowerCase() === emailNorm) : undefined) ||
+          (nameNorm ? profs.find(p => p.name.trim().toLowerCase() === nameNorm) : undefined);
         if (found) setCurrentProfessional(found);
       }).catch(err => console.error('Error fetching professional details:', err));
     }
-  }, [role, systemUser?.name]);
+  }, [role, systemUser]);
 
   useEffect(() => {
     if (darkMode) {
@@ -662,37 +713,62 @@ const AppContent: React.FC = () => {
     };
   }, [systemUser, role]);
 
-  // Load units
+  // Load units (somente quando autenticado; nunca desmonta a tela se já existem unidades carregadas)
+  const userId = user?.id ?? null;
+  const systemUserId = systemUser?.id ?? null;
+
   useEffect(() => {
+    if (!userId || !systemUserId) {
+      setUnits([]);
+      setCurrentUnit('');
+      setUnitsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
     async function loadUnits() {
       try {
+        setUnitsLoading((prev) => (units.length === 0 ? true : prev));
         const data = await unitsApi.getAll();
+        if (cancelled) return;
         setUnits(data);
 
-        // For Admin or Super Admin, default to 'ALL' (Todas as Unidades)
-        if (role === 'admin' || role === 'super_admin') {
-          setCurrentUnit('ALL');
-        } else if (assignedUnit) {
-          const exists = data.some(u => u.id === assignedUnit);
-          setCurrentUnit(exists ? assignedUnit : (data[0]?.id || ''));
-        } else if (data.length > 0) {
-          setCurrentUnit(data[0].id);
-        }
+        // Preserva unidade já escolhida pelo usuário caso continue válida
+        setCurrentUnit((prevUnit) => {
+          if (prevUnit && (prevUnit === 'ALL' || data.some(u => u.id === prevUnit))) {
+            return prevUnit;
+          }
+          if (role === 'admin' || role === 'super_admin') {
+            return 'ALL';
+          }
+          if (assignedUnit) {
+            const exists = data.some(u => u.id === assignedUnit);
+            return exists ? assignedUnit : (data[0]?.id || '');
+          }
+          return data.length > 0 ? data[0].id : '';
+        });
 
       } catch (error) {
-        console.error('Error loading units:', error);
-        toast.error('Erro ao carregar unidades');
+        if (!cancelled) {
+          console.error('Error loading units:', error);
+          toast.error('Erro ao carregar unidades');
+        }
       } finally {
-        setUnitsLoading(false);
+        if (!cancelled) setUnitsLoading(false);
       }
     }
     loadUnits();
-  }, [assignedUnit, role]);
+    return () => { cancelled = true; };
+  }, [userId, systemUserId, assignedUnit, role]);
 
-  // Load announcements
+  // Load announcements (somente quando autenticado)
   useEffect(() => {
+    if (!userId || !systemUserId) {
+      setAnnouncements([]);
+      return;
+    }
     loadAnnouncements();
-  }, []);
+  }, [userId, systemUserId]);
 
   const loadAnnouncements = async () => {
     try {
@@ -706,7 +782,12 @@ const AppContent: React.FC = () => {
   // Professional ID is now auto-detected in ProfessionalPortal by matching systemUser.name
 
   const handleLogout = async () => {
-    await signOut();
+    try {
+      await signOut();
+      toast.success('Você saiu do sistema');
+    } catch (error) {
+      console.error('Erro ao sair:', error);
+    }
   };
 
   // Helper to check permission for routing
@@ -766,8 +847,8 @@ const AppContent: React.FC = () => {
     );
   }
 
-  // Determine access to professional portal
-  const canAccessPortal = hasPermission('access_professional_portal') || role === 'professional' || ((role === 'admin' || role === 'super_admin') && (systemUser?.email?.toLowerCase().includes('pedro') || systemUser?.email?.toLowerCase().includes('wlisses')));
+  // Determine access to professional portal purely by effective permissions (zero email hardcodes)
+  const canAccessPortal = hasPermission('access_professional_portal');
 
   // Determine the default route based on user permissions
   const getDefaultRoute = () => {
@@ -809,17 +890,21 @@ const AppContent: React.FC = () => {
                   ? <Financial currentUnit={currentUnit} currentUserId={systemUser?.id || ''} />
                   : hasPermission('view_secretary_dashboard') || role === 'secretary'
                     ? <SecretaryDashboard currentUnit={currentUnit} announcements={announcements} />
-                    : <Dashboard
-                      currentUnit={currentUnit}
-                      announcements={announcements}
-                      onAddAnnouncement={handleAddAnnouncement}
-                      onDeleteAnnouncement={handleDeleteAnnouncement}
-                      canManageAnnouncements={role === 'admin' || role === 'super_admin'}
-                    />
+                    : (!hasPermission('view_dashboard') && canAccessPortal)
+                      ? <Navigate to="/meu-portal" replace />
+                      : <Dashboard
+                        currentUnit={currentUnit}
+                        announcements={announcements}
+                        onAddAnnouncement={handleAddAnnouncement}
+                        onDeleteAnnouncement={handleDeleteAnnouncement}
+                        canManageAnnouncements={role === 'admin' || role === 'super_admin'}
+                      />
           } />
 
           <Route path="/agenda" element={
-            <Schedule currentUnit={currentUnit} />
+            hasPermission('view_schedule')
+              ? <Schedule currentUnit={currentUnit} />
+              : <Navigate to={getDefaultRoute()} replace />
           } />
 
           <Route path="/reserva-salas" element={
@@ -850,7 +935,7 @@ const AppContent: React.FC = () => {
 
           <Route path="/servicos-planos" element={
             hasPermission('manage_plans')
-              ? <PlansAndServices />
+              ? <PlansAndServices currentUnit={currentUnit} units={units} />
               : <Navigate to={getDefaultRoute()} replace />
           } />
 

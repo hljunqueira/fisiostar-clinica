@@ -355,7 +355,7 @@ export const CheckInPresenceModal: React.FC<CheckInPresenceModalProps> = ({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-3 pt-2 border-t border-blue-100/60 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-blue-100/60 text-xs">
                     <div>
                       <span className="text-gray-500">Sessões Restantes:</span>
                       <p className={`font-black text-sm ${remaining > 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
@@ -709,7 +709,7 @@ export const CheckInPresenceModal: React.FC<CheckInPresenceModalProps> = ({
       {/* MODAL 1: RELATAR / OBSERVAÇÃO DO QUE FOI FEITO (Z-INDEX SUPERIOR Z-99999) */}
       {selectedLogForNotes && (
         <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center z-[99999] p-4 animate-fade-in">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 border border-gray-100 animate-scale-up">
+          <div className="bg-white rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 shadow-2xl space-y-4 border border-gray-100 animate-scale-up">
             <div className="flex items-center justify-between">
               <h3 className="font-black text-gray-900 text-base">📝 Relatar Atendimento / Observação</h3>
               <button
@@ -774,7 +774,7 @@ export const CheckInPresenceModal: React.FC<CheckInPresenceModalProps> = ({
       {/* MODAL 2: ESTORNO DE SESSÃO COM JUSTIFICATIVA OBRIGATÓRIA (Z-INDEX SUPERIOR Z-99999) */}
       {selectedLogForRevert && (
         <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center z-[99999] p-4 animate-fade-in">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 border border-rose-100 animate-scale-up">
+          <div className="bg-white rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 shadow-2xl space-y-4 border border-rose-100 animate-scale-up">
             <div className="flex items-center justify-between">
               <h3 className="font-black text-rose-900 text-base flex items-center gap-2">
                 <span>⚠️ Estornar Sessão do Paciente</span>

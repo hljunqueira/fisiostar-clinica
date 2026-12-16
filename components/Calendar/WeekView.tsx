@@ -83,31 +83,75 @@ const WeekView: React.FC<WeekViewProps> = ({ currentDate, sessions, professional
     const [draggingSession, setDraggingSession] = useState<Session | null>(null);
     const [dragOffset, setDragOffset] = useState({ y: 0 });
 
-    // Get operating hours range from unit, default to 7-19
+    // Get operating hours range from unit, and dynamically adjust to include any scheduled sessions
     const getStartEndHours = (): { startHour: number; endHour: number } => {
-        if (!unit?.operatingHours || unit.operatingHours.length === 0) {
-            return { startHour: 7, endHour: 19 };
-        }
         let minStart = 23;
         let maxEnd = 0;
-        for (const oh of unit.operatingHours) {
-            if (oh.isOpen && oh.start && oh.end) {
-                const start = parseInt(oh.start.split(':')[0], 10);
-                const end = parseInt(oh.end.split(':')[0], 10);
-                if (start < minStart) minStart = start;
-                if (end > maxEnd) maxEnd = end;
+
+        // 1. Horários reais da unidade selecionada no banco de dados
+        if (unit?.operatingHours && unit.operatingHours.length > 0) {
+            for (const oh of unit.operatingHours) {
+                if (oh.isOpen && oh.start && oh.end) {
+                    const start = parseInt(oh.start.split(':')[0], 10);
+                    const end = parseInt(oh.end.split(':')[0], 10);
+                    if (!isNaN(start) && start < minStart) minStart = start;
+                    if (!isNaN(end) && end > maxEnd) maxEnd = end;
+                }
             }
         }
-        return { startHour: minStart !== 23 ? minStart : 7, endHour: maxEnd !== 0 ? maxEnd : 19 };
+
+        // 2. Se for visão global ('ALL') ou se a unidade ainda não tiver horários, agregar das unidades disponíveis
+        if (minStart === 23 || maxEnd === 0) {
+            if (units && units.length > 0) {
+                for (const u of units) {
+                    if (u.operatingHours) {
+                        for (const oh of u.operatingHours) {
+                            if (oh.isOpen && oh.start && oh.end) {
+                                const start = parseInt(oh.start.split(':')[0], 10);
+                                const end = parseInt(oh.end.split(':')[0], 10);
+                                if (!isNaN(start) && start < minStart) minStart = start;
+                                if (!isNaN(end) && end > maxEnd) maxEnd = end;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Se nenhuma unidade tiver horários cadastrados ainda no banco, faixa operacional padrão
+        if (minStart === 23) minStart = 8;
+        if (maxEnd === 0) maxEnd = 18;
+
+        // 4. Adaptar dinamicamente para comportar qualquer atendimento real agendado na semana (ex: encaixes às 06h ou 20h/21h)
+        for (const session of sessions) {
+            if (session.time) {
+                const sHour = parseInt(session.time.split(':')[0], 10);
+                if (!isNaN(sHour)) {
+                    if (sHour < minStart) minStart = sHour;
+                    if (sHour >= maxEnd) maxEnd = Math.min(23, sHour + 1);
+                }
+            }
+            if (session.endTime) {
+                const eHour = parseInt(session.endTime.split(':')[0], 10);
+                if (!isNaN(eHour) && eHour > maxEnd) {
+                    maxEnd = Math.min(23, eHour);
+                }
+            }
+        }
+
+        return {
+            startHour: Math.max(0, minStart),
+            endHour: Math.min(23, Math.max(minStart + 1, maxEnd))
+        };
     };
 
     const { startHour, endHour } = getStartEndHours();
     const hours = Array.from({ length: endHour - startHour + 1 }, (_, i) => i + startHour);
 
-    // Calculate start of week (Monday)
+    // Calculate start of week (Monday; on Sunday advance to upcoming Monday since clinic runs Mon-Sat)
     const startOfWeek = new Date(currentDate);
     const day = startOfWeek.getDay();
-    const diff = startOfWeek.getDate() - day + (day === 0 ? -6 : 1);
+    const diff = startOfWeek.getDate() + (day === 0 ? 1 : 1 - day);
     startOfWeek.setDate(diff);
 
     const endOfWeek = new Date(startOfWeek);
@@ -161,25 +205,28 @@ const WeekView: React.FC<WeekViewProps> = ({ currentDate, sessions, professional
 
         const targetCell = e.currentTarget as HTMLElement;
         const gridRect = targetCell.getBoundingClientRect();
-        const relativeY = e.clientY - gridRect.top - dragOffset.y + (scrollRef.current?.scrollTop || 0);
+        const relativeY = Math.max(0, e.clientY - gridRect.top - dragOffset.y);
 
-        // Calculate new time based on drop position
-        const totalMinutes = (relativeY / 60) * 60 + startHour * 60;
-        const newHour = Math.floor(totalMinutes / 60);
-        const newMinutes = Math.round((totalMinutes % 60) / 15) * 15; // Snap to 15-minute intervals
+        // Snap seguro a intervalos de 15 min (garante minutos sempre em 00/15/30/45, nunca 60)
+        const minTotal = startHour * 60;
+        const maxTotal = endHour * 60;
+        const snappedTotal = Math.max(minTotal, Math.min(maxTotal, Math.round((startHour * 60 + relativeY) / 15) * 15));
+        const newHour = Math.floor(snappedTotal / 60);
+        const newMinutes = snappedTotal % 60;
 
-        // Clamp to valid hours
-        const clampedHour = Math.max(startHour, Math.min(endHour, newHour));
-        const newTime = `${clampedHour.toString().padStart(2, '0')}:${newMinutes.toString().padStart(2, '0')}`;
+        const newTime = `${newHour.toString().padStart(2, '0')}:${newMinutes.toString().padStart(2, '0')}`;
         const newDate = formatDateYMD(targetDate);
+        const oldTimeHHMM = (draggingSession.time || '').slice(0, 5);
 
         const updates: Partial<Session> = {};
-        if (newTime !== draggingSession.time) {
+        if (newTime !== oldTimeHHMM) {
             updates.time = newTime;
-            const [h, m] = newTime.split(':').map(Number);
-            const endH = (h + 1) % 24;
-            updates.endTime = `${endH.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
-            updates.duration = 60;
+            const dur = draggingSession.duration || 60;
+            const endTotal = (newHour * 60 + newMinutes + dur) % (24 * 60);
+            const endH = Math.floor(endTotal / 60);
+            const endM = endTotal % 60;
+            updates.endTime = `${endH.toString().padStart(2, '0')}:${endM.toString().padStart(2, '0')}`;
+            updates.duration = dur;
         }
         if (newDate !== draggingSession.date) updates.date = newDate;
 
@@ -291,13 +338,15 @@ const WeekView: React.FC<WeekViewProps> = ({ currentDate, sessions, professional
 
                                 {/* Closed overlay */}
                                 {isClosed && (
-                                    <div className="absolute inset-0 bg-gray-200/30 flex items-center justify-center">
-                                        <span className="text-gray-400 text-xs font-medium">Fechado</span>
+                                    <div className="absolute inset-0 bg-gray-100/40 pointer-events-none flex items-center justify-center z-0">
+                                        <span className="text-gray-400 text-xs font-semibold uppercase tracking-wider select-none bg-white/90 px-2 py-0.5 rounded border border-gray-200">
+                                            Fechado
+                                        </span>
                                     </div>
                                 )}
 
                                 {/* Sessions with Smart Dynamic Overlapping Layout */}
-                                {!isClosed && (() => {
+                                {(() => {
                                     const dayLayouts = calculateOverlappingLayout(daySessions, startHour, 60, true);
 
                                     return daySessions.map(session => {
@@ -308,8 +357,10 @@ const WeekView: React.FC<WeekViewProps> = ({ currentDate, sessions, professional
                                         const [sessionHour, sessionMin] = session.time.split(':').map(Number);
                                         const topOffset = layout ? layout.top : ((sessionHour - startHour) * 60 + (sessionMin / 60) * 60);
                                         const cardHeight = layout ? `${Math.max(46, layout.height)}px` : '54px';
-                                        const leftStyle = layout ? `calc(${layout.leftPercent}% + 1px)` : '2px';
-                                        const widthStyle = layout ? `calc(${layout.widthPercent}% - 2px)` : 'calc(100% - 4px)';
+                                        // Reserva ~12% de margem livre à direita de cada coluna (estilo ZenFisio) para separar dias e permitir clique no slot
+                                        const usableWidthRatio = 0.88;
+                                        const leftStyle = layout ? `calc(${(layout.leftPercent * usableWidthRatio).toFixed(2)}% + 2px)` : '2px';
+                                        const widthStyle = layout ? `calc(${(layout.widthPercent * usableWidthRatio).toFixed(2)}% - 3px)` : 'calc(88% - 4px)';
                                         const zIndex = layout ? layout.zIndex : 10;
                                         const isMultiCol = layout && layout.totalColumns > 1;
 

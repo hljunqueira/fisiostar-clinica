@@ -119,7 +119,7 @@ export const FacialScanModal: React.FC<FacialScanModalProps> = ({
             <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm transition-opacity" onClick={onClose} />
 
             {/* Modal Box */}
-            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg relative z-10 overflow-hidden animate-fadeIn border border-slate-100">
+            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto relative z-10 animate-fadeIn border border-slate-100">
                 {/* Header */}
                 <div className="flex items-center justify-between p-5 border-b border-slate-100 bg-slate-50/50">
                     <div className="flex items-center gap-3">

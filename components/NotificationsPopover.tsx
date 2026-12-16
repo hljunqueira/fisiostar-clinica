@@ -37,7 +37,7 @@ export const NotificationsPopover: React.FC<NotificationsPopoverProps> = ({ noti
 
             {/* Popover */}
             {isOpen && (
-                <div className="absolute right-0 mt-2 w-80 md:w-96 bg-white rounded-xl shadow-xl border border-gray-100 z-40 transform origin-top-right animate-fade-in divide-y divide-gray-100">
+                <div className="absolute right-0 mt-2 w-[calc(100vw-1.5rem)] max-w-[360px] md:w-96 md:max-w-none bg-white rounded-xl shadow-xl border border-gray-100 z-40 transform origin-top-right animate-fade-in divide-y divide-gray-100">
                     <div className="p-4 flex items-center justify-between bg-gray-50 rounded-t-xl">
                         <h3 className="font-bold text-gray-900">Notificações</h3>
                         <div className="flex gap-2">

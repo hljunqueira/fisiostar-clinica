@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { systemUsersApi } from '../services/api';
 import type { SystemUser, UserRole, UnitId } from '../../types';
@@ -21,30 +21,57 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const [user, setUser] = useState<User | null>(null);
     const [systemUser, setSystemUser] = useState<SystemUser | null>(null);
     const [loading, setLoading] = useState(true);
+    const currentUserIdRef = useRef<string | null>(null);
 
     useEffect(() => {
-        // Check active session
+        // Check active session and validate against GoTrue server (blocks revoked sessions immediately)
         supabase.auth.getSession()
-            .then(({ data: { session } }) => {
-                setUser(session?.user ?? null);
-                if (session?.user?.email) {
-                    loadSystemUser(session.user.email);
-                } else {
+            .then(async ({ data: { session } }) => {
+                if (!session?.user?.email) {
+                    currentUserIdRef.current = null;
+                    setUser(null);
+                    setSystemUser(null);
                     setLoading(false);
+                    return;
                 }
+                const { data: userData, error: userError } = await supabase.auth.getUser();
+                if (userError || !userData?.user) {
+                    await signOut();
+                    setLoading(false);
+                    return;
+                }
+                currentUserIdRef.current = userData.user.id;
+                setUser(userData.user);
+                await loadSystemUser(userData.user.email || session.user.email);
             })
             .catch((err) => {
                 console.error('Error fetching auth session:', err);
+                currentUserIdRef.current = null;
                 setUser(null);
                 setSystemUser(null);
                 setLoading(false);
             });
 
-        // Listen for auth changes
-        const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-            setUser(session?.user ?? null);
-            if (session?.user?.email) {
-                loadSystemUser(session.user.email);
+        // Listen for auth changes — ignora TOKEN_REFRESHED / re-emissões do mesmo usuário ao trocar de aba
+        const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+            const incomingUser = session?.user ?? null;
+
+            if (event === 'SIGNED_OUT' || !incomingUser) {
+                currentUserIdRef.current = null;
+                setUser(null);
+                setSystemUser(null);
+                setLoading(false);
+                return;
+            }
+
+            if (event === 'TOKEN_REFRESHED' || currentUserIdRef.current === incomingUser.id) {
+                return;
+            }
+
+            currentUserIdRef.current = incomingUser.id;
+            setUser(incomingUser);
+            if (incomingUser.email) {
+                loadSystemUser(incomingUser.email);
             } else {
                 setSystemUser(null);
                 setLoading(false);
@@ -119,9 +146,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     async function signOut() {
-        const { error } = await supabase.auth.signOut();
-        if (error) throw error;
-        setSystemUser(null);
+        try {
+            // Tenta revogar a sessão no servidor (GoTrue) primeiro para invalidar refresh tokens
+            const { error } = await supabase.auth.signOut();
+            if (error) {
+                await supabase.auth.signOut({ scope: 'local' });
+            }
+        } catch (error) {
+            console.warn('Aviso no signOut do Supabase (prosseguindo com limpeza local):', error);
+            try {
+                await supabase.auth.signOut({ scope: 'local' });
+            } catch {
+                // Ignora erro secundário de limpeza local
+            }
+        } finally {
+            // Garante reset imediato do estado da aplicação
+            currentUserIdRef.current = null;
+            setUser(null);
+            setSystemUser(null);
+
+            // Limpa tokens, chaves de sessão e caches sensíveis no localStorage e sessionStorage
+            try {
+                const keysToRemove: string[] = [];
+                for (let i = 0; i < localStorage.length; i++) {
+                    const key = localStorage.key(i);
+                    if (
+                        key &&
+                        (key.startsWith('sb-') ||
+                            key.includes('auth-token') ||
+                            key.includes('supabase') ||
+                            key === 'fisiostar_audit_logs')
+                    ) {
+                        keysToRemove.push(key);
+                    }
+                }
+                keysToRemove.forEach(k => localStorage.removeItem(k));
+                sessionStorage.clear();
+            } catch (storageErr) {
+                console.warn('Erro ao limpar storage de autenticação:', storageErr);
+            }
+        }
     }
 
     const value: AuthContextType = {

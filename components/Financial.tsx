@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { ConfirmModal } from './ConfirmModal';
 import { FinancialDashboard } from './FinancialDashboard';
 import Professionals from './Professionals';
@@ -6,12 +6,15 @@ import { QuickPatientModal } from './QuickPatientModal';
 import {
     DollarSign, Calendar, CheckCircle2, Clock, Download, Filter, Plus,
     TrendingUp, TrendingDown, X, Save, Trash2, FileText, ChevronLeft,
-    ChevronRight, Check, AlertCircle, Eye, Building2, User, CreditCard,
+    ChevronRight, Check, AlertCircle, Eye, Building2, User, Users, CreditCard,
     ArrowUpRight, ArrowDownRight, Sparkles, BarChart2, ShieldCheck, Briefcase,
     Receipt, CheckSquare, Square, Printer, Copy, MessageCircle, Share2,
     Crown, AlertTriangle, Layers, Percent, ChevronDown, CalendarCheck,
-    ArrowRightLeft, Wallet, Package, Search, UserCheck, Edit, UserPlus, Phone
+    ArrowRightLeft, Wallet, Package, Search, UserCheck, Edit, UserPlus, Phone, ArrowLeft
 } from 'lucide-react';
+import { FinancialClientGrouping } from './FinancialClientGrouping';
+import { PlanTemplateCombobox } from './PlanTemplateCombobox';
+import { sanitizeCsvCell } from '../src/utils/security';
 
 // Helper de formatação de data pura (DD/MM/AAAA) sem distorção de fuso horário UTC
 export const formatDateBR = (isoDate?: string | null): string => {
@@ -23,11 +26,18 @@ export const formatDateBR = (isoDate?: string | null): string => {
     }
     return isoDate;
 };
-import { UnitId, Professional, Patient, Session, isSecretaryProfessional, isClinicalProfessional } from '../types';
+import { UnitId, Professional, Patient, Session, isSecretaryProfessional, isClinicalProfessional, PlanTemplate } from '../types';
 import type { Payment, Expense, Revenue, CreateExpense, CreateRevenue, PaymentAuditSession, PaymentAuditPackage } from '../src/types/financial';
 import type { EmployeeAdvance } from '../src/types';
 import { paymentsApi, expensesApi, revenuesApi, advancesApi } from '../src/services/financial-api';
-import { professionalsApi, patientsApi, unitsApi, sessionsApi, auditLogsApi, patientPlansApi } from '../src/services/api';
+import { professionalsApi, patientsApi, unitsApi, sessionsApi, auditLogsApi, patientPlansApi, specialtiesApi, planTemplatesApi } from '../src/services/api';
+import {
+    resolveSessionPrice as resolveSessionPriceShared,
+    calculateSessionCommission as calculateSessionCommissionShared,
+    normalizeDateIso,
+    isDummyParticularPlan
+} from '../src/utils/financialCalculations';
+import { getLocalTodayIso, addDaysToIso, formatIsoToBr } from '../src/utils/planCalculations';
 import toast from 'react-hot-toast';
 
 interface FinancialProps {
@@ -58,6 +68,7 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
     const [patients, setPatients] = useState<Patient[]>([]);
     const [units, setUnits] = useState<any[]>([]);
     const [allSessions, setAllSessions] = useState<Session[]>([]);
+    const [planTemplates, setPlanTemplates] = useState<PlanTemplate[]>([]);
 
     // Modais
     const [showExpenseModal, setShowExpenseModal] = useState(false);
@@ -124,6 +135,13 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
     // Separação de visualização da Folha: Corpo Clínico vs Recepção & Secretárias (Para não confundir)
     const [payrollStaffType, setPayrollStaffType] = useState<'clinical' | 'secretaries' | 'all'>('clinical');
 
+    // Filtros de usabilidade da Folha
+    const [profSearch, setProfSearch] = useState('');
+    const [onlyActive, setOnlyActive] = useState(false);
+
+    // Sub-seção de visualização do Fluxo de Caixa
+    const [cashflowSection, setCashflowSection] = useState<'all' | 'revenues' | 'expenses' | 'advances'>('all');
+
     // Estado para ajuste rápido de salário fixo de colaboradores
     const [editingSalaryProf, setEditingSalaryProf] = useState<{ id: string; name: string; baseSalary: number } | null>(null);
     const [tempSalaryValue, setTempSalaryValue] = useState<string>('');
@@ -158,7 +176,8 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                 patientsData,
                 unitsData,
                 sessionsData,
-                allPaymentsData
+                allPaymentsData,
+                planTemplatesData
             ] = await Promise.all([
                 paymentsApi.getAll({
                     periodStart,
@@ -171,7 +190,8 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                 patientsApi.getAll(),
                 unitsApi.getAll(),
                 sessionsApi.getAll(unitFilter ? { unitId: unitFilter } : {}),
-                paymentsApi.getAll()
+                paymentsApi.getAll(),
+                planTemplatesApi.getAll().catch(() => [])
             ]);
 
             setPayments(paymentsData);
@@ -184,6 +204,7 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
             setPatients(patientsData);
             setUnits(unitsData);
             setAllSessions(sessionsData);
+            setPlanTemplates(planTemplatesData);
         } catch (error) {
             console.error('Error loading financial data:', error);
             toast.error('Erro ao carregar dados financeiros');
@@ -192,76 +213,33 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
         }
     }
 
-    // Helper: Cálculo de comissão para cada sessão
-    const calculateSessionCommission = (session: Session, prof: Professional) => {
-        const price = Number(session.price && session.price > 0 ? session.price : (prof.hourlyRate || 100));
-        const sessionType = (session.type || '').trim().toLowerCase();
+    // Helper: Resolução real do valor da sessão (zero valores hardcoded)
+    const resolveSessionPrice = useCallback((
+        session: Session,
+        prof?: Professional,
+        patient?: Patient,
+        templates?: PlanTemplate[]
+    ): number => {
+        const pat = patient || patients.find(p => p.id === session.patientId);
+        const p = prof || professionals.find(pr => pr.id === session.professionalId);
+        return resolveSessionPriceShared({
+            session,
+            prof: p,
+            patient: pat,
+            planTemplates: templates || planTemplates
+        });
+    }, [patients, planTemplates, professionals]);
 
-        let commissionType: 'percentage' | 'fixed' = 'percentage';
-        let commissionValue = 50; // 50% default
-
-        const isEvaluation = sessionType.includes('avalia') || sessionType.includes('avaliacao') || sessionType.includes('avaliação');
-
-        const matchedService = prof.services?.find(
-            s => s.serviceName.toLowerCase() === sessionType ||
-                sessionType.includes(s.serviceName.toLowerCase()) ||
-                s.serviceName.toLowerCase().includes(sessionType)
-        );
-
-        if (matchedService) {
-            commissionType = matchedService.commissionType;
-            commissionValue = matchedService.commissionValue;
-        } else if (isEvaluation) {
-            const evalService = prof.services?.find(s => s.serviceName.toLowerCase().includes('avalia'));
-            commissionType = evalService ? evalService.commissionType : 'percentage';
-            commissionValue = evalService ? evalService.commissionValue : 60;
-        } else if (sessionType.includes('personal') || sessionType.includes('nata') || sessionType.includes('natação')) {
-            const persService = prof.services?.find(s => s.serviceName.toLowerCase().includes('personal') || s.serviceName.toLowerCase().includes('nata'));
-            commissionType = persService ? persService.commissionType : 'percentage';
-            commissionValue = persService ? persService.commissionValue : 50;
-        } else if (prof.hourlyRate && prof.hourlyRate > 0) {
-            commissionType = 'fixed';
-            commissionValue = prof.hourlyRate;
-        }
-
-        let commissionEarned = 0;
-        let rateLabel = '';
-
-        if (commissionType === 'percentage') {
-            commissionEarned = (price * commissionValue) / 100;
-            rateLabel = `${commissionValue}%`;
-        } else {
-            commissionEarned = commissionValue;
-            rateLabel = `R$ ${commissionValue.toFixed(2)}`;
-        }
-
-        // Taxa que o profissional paga à clínica se regime parceria
-        let clinicFee = 0;
-        if (prof.contractType === 'partnership') {
-            if (prof.clinicFeeType === 'percentage') {
-                clinicFee = (price * (prof.clinicFeeValue || 0)) / 100;
-            } else if (prof.clinicFeeType === 'fixed') {
-                clinicFee = prof.clinicFeeValue || 0;
-            }
-        }
-
-        // Retenção que fica com a clínica
-        const clinicRetained = Math.max(0, price - commissionEarned);
-        const clinicPercentage = commissionType === 'percentage'
-            ? Math.max(0, 100 - commissionValue)
-            : (price > 0 ? Math.round((clinicRetained / price) * 100) : 0);
-
-        return {
-            price,
-            commissionType,
-            commissionValue,
-            commissionEarned,
-            rateLabel,
-            clinicFee,
-            clinicRetained,
-            clinicPercentage
-        };
-    };
+    // Helper: Cálculo real de comissão (lê exclusivamente de professional_services; zero fallbacks chutados)
+    const calculateSessionCommission = useCallback((session: Session, prof: Professional) => {
+        const patient = patients.find(p => p.id === session.patientId);
+        return calculateSessionCommissionShared({
+            session,
+            prof,
+            patient,
+            planTemplates
+        });
+    }, [patients, planTemplates]);
 
     // Estatísticas da Agenda no Mês Selecionado (Comparativo Agenda x Financeiro)
     const agendaComparisonStats = useMemo(() => {
@@ -271,24 +249,30 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
             return matchDate && matchUnit;
         });
 
+        const getSessionVal = (s: Session) => {
+            const p = professionals.find(prof => prof.id === s.professionalId);
+            const pat = patients.find(patient => patient.id === s.patientId);
+            return resolveSessionPrice(s, p, pat, planTemplates);
+        };
+
         const totalCount = monthSessions.length;
-        const totalGross = monthSessions.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
+        const totalGross = monthSessions.reduce((sum, s) => sum + getSessionVal(s), 0);
 
         const realized = monthSessions.filter(s => s.status === 'Realizada' || s.isLateCancellation === true);
         const realizedCount = realized.length;
-        const realizedGross = realized.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
+        const realizedGross = realized.reduce((sum, s) => sum + getSessionVal(s), 0);
 
         const confirmed = monthSessions.filter(s => s.status === 'Confirmada' && !s.isLateCancellation);
         const confirmedCount = confirmed.length;
-        const confirmedGross = confirmed.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
+        const confirmedGross = confirmed.reduce((sum, s) => sum + getSessionVal(s), 0);
 
         const scheduled = monthSessions.filter(s => s.status === 'Agendada' && !s.isLateCancellation);
         const scheduledCount = scheduled.length;
-        const scheduledGross = scheduled.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
+        const scheduledGross = scheduled.reduce((sum, s) => sum + getSessionVal(s), 0);
 
         const canceled = monthSessions.filter(s => (s.status === 'Cancelada' || s.status === 'Falta') && !s.isLateCancellation);
         const canceledCount = canceled.length;
-        const canceledGross = canceled.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
+        const canceledGross = canceled.reduce((sum, s) => sum + getSessionVal(s), 0);
 
         const realizedPercent = totalCount > 0 ? Math.round((realizedCount / totalCount) * 100) : 0;
         const confirmedPercent = totalCount > 0 ? Math.round((confirmedCount / totalCount) * 100) : 0;
@@ -309,11 +293,13 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
             canceledCount,
             canceledGross
         };
-    }, [allSessions, periodStart, periodEnd, selectedUnit]);
+    }, [allSessions, periodStart, periodEnd, selectedUnit, professionals, patients, planTemplates, resolveSessionPrice]);
 
-    // Estatísticas da Equipe no Mês Atual
+    // Estatísticas da Equipe no Mês Atual (exclui recursos de agenda sem profissional, ex.: Raia Livre)
     const teamPayrollStats = useMemo(() => {
-        return professionals.map(prof => {
+        return professionals
+            .filter(prof => (prof.contractType as string) !== 'resource' && prof.crf !== 'RAIA-LIVRE')
+            .map(prof => {
             const isSecretary = Boolean(
                 prof.roles?.includes('secretary') ||
                 prof.specialty?.toLowerCase().includes('secret') ||
@@ -339,7 +325,7 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
             const scheduledSessions = profMonthSessions.filter(s => s.status === 'Agendada' && !s.isLateCancellation);
             const canceledSessions = profMonthSessions.filter(s => (s.status === 'Cancelada' || s.status === 'Falta') && !s.isLateCancellation);
 
-            // Sessões consideradas na folha com base no seletor
+            // Sessões consideradas na folha com base no seletor (Base Folha)
             const activeSessions = profMonthSessions.filter(s => {
                 if (s.isLateCancellation === true) return true;
                 if (payrollBaseFilter === 'realized') return s.status === 'Realizada';
@@ -347,27 +333,46 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                 return s.status === 'Realizada' || s.status === 'Confirmada' || s.status === 'Agendada';
             });
 
-            // Vales pendentes ou concedidos no período
-            const profAdvances = advances.filter(a => a.professionalId === prof.id);
+            // Vales PENDENTES no período (nunca descontar vales já 'deducted' ou 'cancelled')
+            const profAdvances = advances.filter(a => a.professionalId === prof.id && a.status === 'pending');
             const totalAdvances = profAdvances.reduce((sum, a) => sum + a.amount, 0);
 
-            // Pagamento já registrado neste mês?
-            const existingPayment = payments.find(p => p.professionalId === prof.id);
+            // Pagamento ativo (ignora pagamentos cancelados)
+            const existingPayment = payments.find(p => p.professionalId === prof.id && p.status !== 'cancelled');
 
-            // Soma das produções e comissões para as sessões ativas (Secretárias não têm comissão clínica)
+            // Produção ATIVA (da Base Folha selecionada)
             let grossProduction = 0;
             let totalCommission = 0;
             let totalClinicFee = 0;
             let lateCancellationsCount = 0;
+            let hasMissingCommissionRule = false;
+
+            // Produção PROJETADA (Total de atendimentos da agenda do mês, exceto cancelados)
+            let projectedGross = 0;
+            let projectedCommission = 0;
+            let projectedClinicMargin = 0;
 
             if (!isSecretary) {
+                // Cálculo das sessões ativas na base atual
                 activeSessions.forEach(s => {
                     const calc = calculateSessionCommission(s, prof);
                     grossProduction += calc.price;
                     totalCommission += calc.commissionEarned;
                     totalClinicFee += calc.clinicFee;
+                    if (calc.missingCommissionRule) hasMissingCommissionRule = true;
                     if (s.isLateCancellation) {
                         lateCancellationsCount++;
+                    }
+                });
+
+                // Projeção total da agenda (Sessões não canceladas)
+                profMonthSessions.forEach(s => {
+                    if (s.status !== 'Cancelada' && s.status !== 'Falta') {
+                        const calc = calculateSessionCommission(s, prof);
+                        projectedGross += calc.price;
+                        projectedCommission += calc.commissionEarned;
+                        projectedClinicMargin += calc.clinicRetained;
+                        if (calc.missingCommissionRule) hasMissingCommissionRule = true;
                     }
                 });
             }
@@ -384,6 +389,8 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                 ? (existingPayment.netAmount ?? existingPayment.totalAmount)
                 : Math.max(0, (baseSalary + totalCommission) - totalAdvances - totalClinicFee);
 
+            const projectedNetAmount = Math.max(0, (baseSalary + projectedCommission) - totalAdvances - totalClinicFee);
+
             return {
                 professional: prof,
                 isSecretary,
@@ -395,43 +402,98 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                 scheduledCount: scheduledSessions.length,
                 canceledCount: canceledSessions.length,
                 lateCancellationsCount,
+                hasMissingCommissionRule,
                 grossProduction,
                 totalCommission,
                 clinicRetainedMargin,
+                projectedGross,
+                projectedCommission,
+                projectedClinicMargin,
+                projectedNetAmount,
                 baseSalary,
                 totalAdvances,
                 totalClinicFee,
                 netAmount,
                 existingPayment,
-                hasActivity: matchesUnit && (isSecretary || profMonthSessions.length > 0 || baseSalary > 0 || totalAdvances > 0 || !!existingPayment)
+                matchesUnit,
+                hasActivity: matchesUnit && (profMonthSessions.length > 0 || baseSalary > 0 || totalAdvances > 0 || !!existingPayment)
             };
         });
-    }, [professionals, allSessions, advances, payments, periodStart, periodEnd, selectedUnit, payrollBaseFilter]);
+    }, [professionals, allSessions, advances, payments, periodStart, periodEnd, selectedUnit, payrollBaseFilter, calculateSessionCommission]);
 
     // Listas Separáveis: Corpo Clínico vs Recepção & Secretárias
     const clinicalPayrollStats = useMemo(() => {
-        return teamPayrollStats.filter(item => !item.isSecretary && item.hasActivity);
+        return teamPayrollStats.filter(item => !item.isSecretary && item.matchesUnit);
     }, [teamPayrollStats]);
 
     const secretaryPayrollStats = useMemo(() => {
-        return teamPayrollStats.filter(item => item.isSecretary && item.hasActivity);
+        return teamPayrollStats.filter(item => item.isSecretary && item.matchesUnit);
+    }, [teamPayrollStats]);
+
+    // Listas Filtradas por Busca e Atividade Real
+    const filteredClinicalPayroll = useMemo(() => {
+        return clinicalPayrollStats.filter(item => {
+            if (onlyActive && !item.hasActivity) return false;
+            if (profSearch.trim()) {
+                const term = profSearch.toLowerCase().trim();
+                const nameMatch = item.professional.name.toLowerCase().includes(term);
+                const specialtyMatch = (item.professional.specialty || '').toLowerCase().includes(term);
+                return nameMatch || specialtyMatch;
+            }
+            return true;
+        });
+    }, [clinicalPayrollStats, onlyActive, profSearch]);
+
+    const filteredSecretaryPayroll = useMemo(() => {
+        return secretaryPayrollStats.filter(item => {
+            if (onlyActive && !item.hasActivity) return false;
+            if (profSearch.trim()) {
+                const term = profSearch.toLowerCase().trim();
+                const nameMatch = item.professional.name.toLowerCase().includes(term);
+                const specialtyMatch = (item.professional.specialty || '').toLowerCase().includes(term);
+                return nameMatch || specialtyMatch;
+            }
+            return true;
+        });
+    }, [secretaryPayrollStats, onlyActive, profSearch]);
+
+    // Totais Específicos de Folha
+    const totalPayrollCommissions = useMemo(() => {
+        return teamPayrollStats.reduce((sum, item) => item.matchesUnit ? sum + item.totalCommission : sum, 0);
+    }, [teamPayrollStats]);
+
+    const totalProjectedCommissions = useMemo(() => {
+        return teamPayrollStats.reduce((sum, item) => item.matchesUnit ? sum + item.projectedCommission : sum, 0);
+    }, [teamPayrollStats]);
+
+    const totalPayrollBaseSalaries = useMemo(() => {
+        return teamPayrollStats.reduce((sum, item) => item.matchesUnit ? sum + item.baseSalary : sum, 0);
+    }, [teamPayrollStats]);
+
+    const totalPayrollAdvances = useMemo(() => {
+        return teamPayrollStats.reduce((sum, item) => item.matchesUnit ? sum + item.totalAdvances : sum, 0);
+    }, [teamPayrollStats]);
+
+    const totalPayrollProjected = useMemo(() => {
+        return teamPayrollStats.reduce((sum, item) => item.matchesUnit ? sum + item.projectedNetAmount : sum, 0);
     }, [teamPayrollStats]);
 
     // Totais Globais
     const totalRevenues = revenues.reduce((sum, r) => sum + r.amount, 0);
     const totalExpenses = expenses.reduce((sum, e) => sum + e.amount, 0);
-    const totalAdvancesGiven = advances.reduce((sum, a) => sum + a.amount, 0);
+    const totalAdvancesGiven = advances.filter(a => a.status !== 'cancelled').reduce((sum, a) => sum + a.amount, 0);
 
     const totalTeamPaid = payments.filter(p => p.status === 'paid').reduce((sum, p) => sum + (p.netAmount ?? p.totalAmount), 0);
     const totalTeamPending = teamPayrollStats.reduce((sum, item) => {
+        if (!item.matchesUnit) return sum;
         if (!item.existingPayment || item.existingPayment.status === 'pending') {
             return sum + item.netAmount;
         }
         return sum;
     }, 0);
 
-    const totalGrossProduction = teamPayrollStats.reduce((sum, item) => sum + item.grossProduction, 0);
-    const totalClinicMargin = teamPayrollStats.reduce((sum, item) => sum + item.clinicRetainedMargin, 0);
+    const totalGrossProduction = teamPayrollStats.reduce((sum, item) => item.matchesUnit ? sum + item.grossProduction : sum, 0);
+    const totalClinicMargin = teamPayrollStats.reduce((sum, item) => item.matchesUnit ? sum + item.clinicRetainedMargin : sum, 0);
 
     const netOperatingBalance = totalRevenues - totalExpenses - totalTeamPaid;
 
@@ -565,28 +627,28 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
     return (
         <div className="space-y-6 pb-12 animate-fade-in">
             {/* Header Unificado */}
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-gray-200/80 shadow-xs">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs">
                 <div>
-                    <div className="flex items-center gap-2.5">
-                        <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-md shadow-blue-600/20">
+                    <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-xs">
                             <DollarSign className="w-5 h-5" />
                         </div>
                         <div>
-                            <h1 className="text-xl font-black text-gray-900 tracking-tight">Financeiro Integrado FisioStar</h1>
-                            <p className="text-xs text-gray-500">Faturamento, DRE, conferência de sessões, vales e gestão unificada da equipe</p>
+                            <h1 className="text-xl font-black text-slate-900 tracking-tight">Financeiro Integrado FisioStar</h1>
+                            <p className="text-xs text-slate-500">Gestão de folha clínica, conciliação de sessões e fluxo de caixa</p>
                         </div>
                     </div>
                 </div>
 
                 {/* Controles de Unidade e Período */}
-                <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2">
                     {/* Seletor de Unidade */}
-                    <div className="flex items-center gap-1.5 bg-gray-50 px-3 py-1.5 rounded-xl border border-gray-200">
-                        <Building2 className="w-4 h-4 text-gray-500" />
+                    <div className="flex items-center gap-1.5 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200">
+                        <Building2 className="w-4 h-4 text-slate-500" />
                         <select
                             value={selectedUnit}
                             onChange={(e) => setSelectedUnit(e.target.value)}
-                            className="bg-transparent text-xs font-bold text-gray-800 outline-none cursor-pointer"
+                            className="bg-transparent text-xs font-semibold text-slate-800 outline-none cursor-pointer"
                         >
                             <option value="ALL">Todas as Unidades (Consolidado)</option>
                             {units.map(u => (
@@ -596,78 +658,93 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                     </div>
 
                     {/* Navegação de Mês */}
-                    <div className="flex items-center bg-gray-50 rounded-xl border border-gray-200 p-0.5">
+                    <div className="flex items-center bg-slate-50 rounded-xl border border-slate-200 p-0.5">
                         <button
                             onClick={prevMonth}
-                            className="p-1.5 text-gray-500 hover:text-gray-900 hover:bg-white rounded-lg transition-colors cursor-pointer"
+                            className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-white rounded-lg transition-colors cursor-pointer"
                             title="Mês Anterior"
                         >
                             <ChevronLeft className="w-4 h-4" />
                         </button>
-                        <span className="px-3 text-xs font-bold text-gray-800 capitalize select-none min-w-[130px] text-center">
+                        <span className="px-3 text-xs font-bold text-slate-800 capitalize select-none min-w-[130px] text-center">
                             {monthLabel}
                         </span>
                         <button
                             onClick={nextMonth}
-                            className="p-1.5 text-gray-500 hover:text-gray-900 hover:bg-white rounded-lg transition-colors cursor-pointer"
+                            className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-white rounded-lg transition-colors cursor-pointer"
                             title="Próximo Mês"
                         >
                             <ChevronRight className="w-4 h-4" />
                         </button>
                     </div>
 
-                    {/* Botão de Exportar Relatório */}
+                    {/* Botão de Exportar */}
                     <button
                         onClick={() => handleOpenExportForProf(undefined)}
                         className="flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all cursor-pointer shadow-xs"
                         title="Exportar relatório com filtros avançados, impressão e WhatsApp"
                     >
                         <Download className="w-3.5 h-3.5" />
-                        <span>Exportar / Extrato</span>
+                        <span>Exportar {activeTab === 'payroll' ? 'Folha' : 'Extrato'}</span>
                     </button>
 
-                    {/* Botões de Ação Rápida */}
-                    <button
-                        onClick={() => setShowAdvanceModal(true)}
-                        className="flex items-center gap-1.5 px-3 py-2 bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs"
-                    >
-                        <CreditCard className="w-3.5 h-3.5" />
-                        <span>Novo Vale</span>
-                    </button>
+                    {/* Ação Contextual da Folha */}
+                    {activeTab === 'payroll' && (
+                        <button
+                            onClick={() => setShowAdvanceModal(true)}
+                            className="flex items-center gap-1.5 px-3 py-2 bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs"
+                        >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Novo Vale</span>
+                        </button>
+                    )}
 
-                    <button
-                        onClick={() => { setSelectedExpense(null); setShowExpenseModal(true); }}
-                        className="flex items-center gap-1.5 px-3 py-2 bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs"
-                    >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Nova Despesa</span>
-                    </button>
+                    {/* Ações Contextuais do Caixa */}
+                    {activeTab === 'cashflow' && (
+                        <>
+                            <button
+                                onClick={() => setShowRevenueModal(true)}
+                                className="flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs"
+                            >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Nova Receita</span>
+                            </button>
 
-                    <button
-                        onClick={() => setShowRevenueModal(true)}
-                        className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-md shadow-emerald-600/20"
-                    >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Nova Receita</span>
-                    </button>
+                            <button
+                                onClick={() => { setSelectedExpense(null); setShowExpenseModal(true); }}
+                                className="flex items-center gap-1.5 px-3 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs"
+                            >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Nova Despesa</span>
+                            </button>
 
-                    <button
-                        onClick={() => setShowCharts(!showCharts)}
-                        className={`p-2 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${showCharts ? 'bg-blue-600 border-blue-600 text-white' : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'}`}
-                        title={showCharts ? "Ocultar Gráficos" : "Exibir Gráficos"}
-                    >
-                        <BarChart2 className="w-4 h-4" />
-                    </button>
+                            <button
+                                onClick={() => setShowAdvanceModal(true)}
+                                className="flex items-center gap-1.5 px-3 py-2 bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs"
+                            >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Novo Vale</span>
+                            </button>
+
+                            <button
+                                onClick={() => setShowCharts(!showCharts)}
+                                className={`p-2 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${showCharts ? 'bg-blue-600 border-blue-600 text-white' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+                                title={showCharts ? "Ocultar Gráficos" : "Exibir Gráficos"}
+                            >
+                                <BarChart2 className="w-4 h-4" />
+                            </button>
+                        </>
+                    )}
                 </div>
             </div>
 
-            {/* Sub-abas de Navegação: Folha & Fechamento | Equipe & Contratos | Fluxo de Caixa (DRE) */}
-            <div className="flex items-center gap-2 border-b border-gray-200 pb-3">
+            {/* Sub-abas de Navegação */}
+            <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
                 <button
                     onClick={() => setActiveTab('payroll')}
-                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${activeTab === 'payroll'
-                        ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/20'
-                        : 'bg-white text-gray-600 hover:bg-gray-50 border border-gray-200'
+                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${activeTab === 'payroll'
+                        ? 'bg-blue-600 text-white shadow-xs font-bold'
+                        : 'bg-white text-slate-600 hover:bg-slate-50 border border-slate-200'
                         }`}
                 >
                     <ShieldCheck className="w-4 h-4" />
@@ -675,336 +752,331 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                 </button>
 
                 <button
-                    onClick={() => setActiveTab('team')}
-                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${activeTab === 'team'
-                        ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/20'
-                        : 'bg-white text-gray-600 hover:bg-gray-50 border border-gray-200'
-                        }`}
-                >
-                    <User className="w-4 h-4" />
-                    <span>Equipe, Contratos & Comissões</span>
-                </button>
-
-                <button
                     onClick={() => setActiveTab('cashflow')}
-                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${activeTab === 'cashflow'
-                        ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/20'
-                        : 'bg-white text-gray-600 hover:bg-gray-50 border border-gray-200'
+                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${activeTab === 'cashflow'
+                        ? 'bg-blue-600 text-white shadow-xs font-bold'
+                        : 'bg-white text-slate-600 hover:bg-slate-50 border border-slate-200'
                         }`}
                 >
                     <TrendingUp className="w-4 h-4" />
                     <span>Fluxo de Caixa & Lançamentos</span>
                 </button>
+
+                <button
+                    onClick={() => setActiveTab('team')}
+                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${activeTab === 'team'
+                        ? 'bg-blue-600 text-white shadow-xs font-bold'
+                        : 'bg-white text-slate-600 hover:bg-slate-50 border border-slate-200'
+                        }`}
+                >
+                    <Users className="w-4 h-4" />
+                    <span>Equipe, Contratos & Comissões</span>
+                </button>
             </div>
 
-            {/* CONTEÚDO DA ABA: EQUIPE & CONTRATOS (EMBUTIDA NO FINANCEIRO) */}
-            {activeTab === 'team' && (
-                <div className="bg-white rounded-2xl border border-gray-200/80 shadow-xs p-6 animate-fade-in">
-                    <div className="mb-6 pb-4 border-b border-gray-100 flex items-center justify-between">
-                        <div>
-                            <h2 className="text-lg font-black text-gray-900 flex items-center gap-2">
-                                <User className="w-5 h-5 text-blue-600" />
-                                Gestão Integrada da Equipe & Regimes Contratuais
-                            </h2>
-                            <p className="text-xs text-gray-500 mt-0.5">
-                                Gerencie profissionais, sócios com pró-labore, funcionários CLT, contratos PJ e percentuais por serviço prestado.
-                            </p>
-                        </div>
-                    </div>
-                    <Professionals currentUnit={selectedUnit === 'ALL' ? (units[0]?.id || '') : selectedUnit} />
-                </div>
-            )}
-
-            {/* CONTEÚDO DAS DEMAIS ABAS (PAYROLL & CASHFLOW) */}
-            {activeTab !== 'team' && (
-                <>
-                    {/* KPI Cards em Grid de 5 Colunas */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
-                        {/* 1. Receitas */}
-                        <div className="bg-white p-4 rounded-2xl border border-emerald-100 shadow-xs flex flex-col justify-between">
+            {/* 1. ABA DE CONFERÊNCIA DE FOLHA & SESSÕES */}
+            {activeTab === 'payroll' && (
+                <div className="space-y-6">
+                    {/* KPI Cards Específicos da Folha da Equipe */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                        {/* 1. Folha Líquida da Equipe */}
+                        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
                             <div className="flex items-center justify-between mb-2">
-                                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">Faturamento</span>
-                                <div className="p-2 bg-emerald-50 rounded-xl text-emerald-600">
-                                    <TrendingUp className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <div>
-                                <h3 className="text-xl font-black text-gray-900">
-                                    R$ {totalRevenues.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                </h3>
-                                <p className="text-[11px] text-gray-400 mt-0.5">{revenues.length} recebimento(s)</p>
-                            </div>
-                        </div>
-
-                        {/* 2. Despesas Gerais */}
-                        <div className="bg-white p-4 rounded-2xl border border-red-100 shadow-xs flex flex-col justify-between">
-                            <div className="flex items-center justify-between mb-2">
-                                <span className="text-[11px] font-bold uppercase tracking-wider text-red-700">Despesas Clínicas</span>
-                                <div className="p-2 bg-red-50 rounded-xl text-red-600">
-                                    <TrendingDown className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <div>
-                                <h3 className="text-xl font-black text-gray-900">
-                                    R$ {totalExpenses.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                </h3>
-                                <p className="text-[11px] text-gray-400 mt-0.5">{expenses.length} lançamento(s)</p>
-                            </div>
-                        </div>
-
-                        {/* 3. Vales e Adiantamentos */}
-                        <div className="bg-white p-4 rounded-2xl border border-amber-100 shadow-xs flex flex-col justify-between">
-                            <div className="flex items-center justify-between mb-2">
-                                <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700">Vales Concedidos</span>
-                                <div className="p-2 bg-amber-50 rounded-xl text-amber-600">
-                                    <CreditCard className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <div>
-                                <h3 className="text-xl font-black text-gray-900">
-                                    R$ {totalAdvancesGiven.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                </h3>
-                                <p className="text-[11px] text-gray-400 mt-0.5">{advances.length} vale(s) no mês</p>
-                            </div>
-                        </div>
-
-                        {/* 4. Total a Pagar à Equipe */}
-                        <div className="bg-white p-4 rounded-2xl border border-blue-100 shadow-xs flex flex-col justify-between">
-                            <div className="flex items-center justify-between mb-2">
-                                <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700">Folha da Equipe</span>
-                                <div className="p-2 bg-blue-50 rounded-xl text-blue-600">
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Folha da Equipe</span>
+                                <div className="p-1.5 bg-blue-50 text-blue-600 rounded-lg">
                                     <Briefcase className="w-4 h-4" />
                                 </div>
                             </div>
                             <div>
-                                <h3 className="text-xl font-black text-gray-900">
+                                <h3 className="text-xl font-bold font-mono text-slate-900">
                                     R$ {totalTeamPending.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                                 </h3>
-                                <p className="text-[11px] text-gray-400 mt-0.5">Líquido pendente de acerto</p>
+                                <p className="text-[11px] text-slate-400 mt-0.5">
+                                    Líquido pendente {totalPayrollProjected > totalTeamPending ? `(Proj. Agenda: R$ ${totalPayrollProjected.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})` : 'de acordo'}
+                                </p>
                             </div>
                         </div>
 
-                        {/* 5. Saldo Operacional */}
-                        <div className="bg-gradient-to-br from-gray-900 to-slate-800 text-white p-4 rounded-2xl shadow-xs flex flex-col justify-between">
+                        {/* 2. Comissões de Atendimento */}
+                        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
                             <div className="flex items-center justify-between mb-2">
-                                <span className="text-[11px] font-bold uppercase tracking-wider text-gray-300">Resultado Líquido</span>
-                                <div className="p-2 bg-white/10 rounded-xl text-emerald-400">
-                                    <DollarSign className="w-4 h-4" />
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Comissões Produzidas</span>
+                                <div className="p-1.5 bg-indigo-50 text-indigo-600 rounded-lg">
+                                    <Percent className="w-4 h-4" />
                                 </div>
                             </div>
                             <div>
-                                <h3 className={`text-xl font-black ${netOperatingBalance >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                    R$ {netOperatingBalance.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                <h3 className="text-xl font-bold font-mono text-slate-900">
+                                    R$ {totalPayrollCommissions.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                                 </h3>
-                                <p className="text-[11px] text-gray-400 mt-0.5">Saldo operacional da clínica</p>
+                                <p className="text-[11px] text-slate-400 mt-0.5">
+                                    Produção clínica {totalProjectedCommissions > totalPayrollCommissions ? `(Proj. Agenda: R$ ${totalProjectedCommissions.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})` : 'da equipe'}
+                                </p>
+                            </div>
+                        </div>
+
+                        {/* 3. Salários Fixos / Pró-labore */}
+                        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
+                            <div className="flex items-center justify-between mb-2">
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Fixos & Pró-labore</span>
+                                <div className="p-1.5 bg-purple-50 text-purple-600 rounded-lg">
+                                    <UserCheck className="w-4 h-4" />
+                                </div>
+                            </div>
+                            <div>
+                                <h3 className="text-xl font-bold font-mono text-slate-900">
+                                    R$ {totalPayrollBaseSalaries.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </h3>
+                                <p className="text-[11px] text-slate-400 mt-0.5">Contratos CLT e sócios</p>
+                            </div>
+                        </div>
+
+                        {/* 4. Vales Descontados */}
+                        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
+                            <div className="flex items-center justify-between mb-2">
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Vales Descontados</span>
+                                <div className="p-1.5 bg-amber-50 text-amber-600 rounded-lg">
+                                    <CreditCard className="w-4 h-4" />
+                                </div>
+                            </div>
+                            <div>
+                                <h3 className="text-xl font-bold font-mono text-slate-900">
+                                    R$ {totalPayrollAdvances.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </h3>
+                                <p className="text-[11px] text-slate-400 mt-0.5">{advances.length} adiantamento(s) no mês</p>
                             </div>
                         </div>
                     </div>
 
-                    {/* Dashboard com Gráficos Opcionais */}
-                    {showCharts && (
-                        <div className="transition-all">
-                            <FinancialDashboard revenues={revenues} expenses={expenses} />
-                        </div>
-                    )}
-
-                    {/* SEÇÃO DE CONFERÊNCIA DA EQUIPE & FECHAMENTO DE FOLHA (Exibida na aba payroll ou cashflow) */}
-                    {/* SEÇÃO DE CONFERÊNCIA DA EQUIPE & FECHAMENTO DE FOLHA (Exibida na aba payroll ou cashflow) */}
-                    {activeTab === 'payroll' && (
-                        <div className="space-y-4">
-                            {/* Card Comparativo Agenda x Financeiro */}
-                            <div className="bg-gradient-to-br from-slate-900 via-indigo-950 to-blue-950 rounded-2xl p-5 text-white shadow-md border border-slate-800">
-                                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-white/10">
-                                    <div className="flex items-center gap-3">
-                                        <div className="w-10 h-10 rounded-xl bg-blue-500/20 border border-blue-400/30 flex items-center justify-center text-blue-400">
-                                            <CalendarCheck className="w-5 h-5" />
-                                        </div>
-                                        <div>
-                                            <div className="flex items-center gap-2">
-                                                <h3 className="font-bold text-base text-white">
-                                                    Comparativo: Agenda FisioStar vs Financeiro
-                                                </h3>
-                                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-400/30">
-                                                    Auditoria Contínua
-                                                </span>
-                                            </div>
-                                            <p className="text-xs text-slate-300 mt-0.5">
-                                                Cruzamento em tempo real de sessões agendadas, confirmadas e realizadas no período de {formatDateBR(periodStart)} à {formatDateBR(periodEnd)}.
-                                            </p>
-                                        </div>
-                                    </div>
-
-                                    {/* Seletor de Base de Cálculo da Folha */}
-                                    <div className="flex items-center gap-1.5 bg-white/10 p-1 rounded-xl border border-white/15 backdrop-blur-xs">
-                                        <span className="text-[10px] uppercase font-bold text-slate-300 px-2">Base Folha:</span>
-                                        <button
-                                            type="button"
-                                            onClick={() => setPayrollBaseFilter('realized')}
-                                            className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                                                payrollBaseFilter === 'realized'
-                                                    ? 'bg-emerald-500 text-white shadow-xs'
-                                                    : 'text-slate-300 hover:text-white hover:bg-white/10'
-                                            }`}
-                                            title="Calcula a folha estritamente com as sessões realizadas ou canceladas em cima da hora"
-                                        >
-                                            Realizadas ({agendaComparisonStats.realizedCount})
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => setPayrollBaseFilter('confirmed_realized')}
-                                            className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                                                payrollBaseFilter === 'confirmed_realized'
-                                                    ? 'bg-blue-600 text-white shadow-xs'
-                                                    : 'text-slate-300 hover:text-white hover:bg-white/10'
-                                            }`}
-                                            title="Inclui também sessões com confirmação de presença do paciente"
-                                        >
-                                            Confirmadas ({agendaComparisonStats.realizedCount + agendaComparisonStats.confirmedCount})
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => setPayrollBaseFilter('all')}
-                                            className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                                                payrollBaseFilter === 'all'
-                                                    ? 'bg-purple-600 text-white shadow-xs'
-                                                    : 'text-slate-300 hover:text-white hover:bg-white/10'
-                                            }`}
-                                            title="Projeta o valor total considerando toda a agenda do mês"
-                                        >
-                                            Toda a Agenda ({agendaComparisonStats.totalCount})
-                                        </button>
-                                    </div>
+                    {/* Card Conciliação da Agenda & Financeiro */}
+                    <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs">
+                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100">
+                            <div className="flex items-center gap-3">
+                                <div className="w-9 h-9 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-700">
+                                    <CalendarCheck className="w-4 h-4 text-blue-600" />
                                 </div>
-
-                                {/* Métricas da Agenda */}
-                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-4">
-                                    <div className="bg-white/5 rounded-xl p-3 border border-white/5">
-                                        <div className="text-[11px] font-medium text-slate-400">Total na Agenda</div>
-                                        <div className="text-lg font-black text-white mt-0.5">
-                                            {agendaComparisonStats.totalCount} <span className="text-xs font-normal text-slate-400">sessões</span>
-                                        </div>
-                                        <div className="text-xs text-blue-300 font-semibold mt-0.5">
-                                            R$ {agendaComparisonStats.totalGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                        </div>
+                                <div>
+                                    <div className="flex items-center gap-2">
+                                        <h3 className="font-bold text-sm text-slate-900">
+                                            Comparativo: Agenda FisioStar vs Financeiro
+                                        </h3>
+                                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200">
+                                            Auditoria Contínua
+                                        </span>
                                     </div>
-
-                                    <div className="bg-emerald-500/10 rounded-xl p-3 border border-emerald-500/20">
-                                        <div className="text-[11px] font-medium text-emerald-300 flex items-center justify-between">
-                                            <span>Realizadas / Cobradas</span>
-                                            <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300">
-                                                {agendaComparisonStats.realizedPercent}%
-                                            </span>
-                                        </div>
-                                        <div className="text-lg font-black text-emerald-400 mt-0.5">
-                                            {agendaComparisonStats.realizedCount} <span className="text-xs font-normal text-emerald-300/70">sessões</span>
-                                        </div>
-                                        <div className="text-xs text-emerald-300 font-semibold mt-0.5">
-                                            R$ {agendaComparisonStats.realizedGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                        </div>
-                                    </div>
-
-                                    <div className="bg-blue-500/10 rounded-xl p-3 border border-blue-500/20">
-                                        <div className="text-[11px] font-medium text-blue-300 flex items-center justify-between">
-                                            <span>Confirmadas</span>
-                                            <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-blue-500/20 text-blue-300">
-                                                {agendaComparisonStats.confirmedPercent}%
-                                            </span>
-                                        </div>
-                                        <div className="text-lg font-black text-blue-400 mt-0.5">
-                                            {agendaComparisonStats.confirmedCount} <span className="text-xs font-normal text-blue-300/70">sessões</span>
-                                        </div>
-                                        <div className="text-xs text-blue-300 font-semibold mt-0.5">
-                                            R$ {agendaComparisonStats.confirmedGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                        </div>
-                                    </div>
-
-                                    <div className="bg-purple-500/10 rounded-xl p-3 border border-purple-500/20">
-                                        <div className="text-[11px] font-medium text-purple-300 flex items-center justify-between">
-                                            <span>Agendadas (Aguardando)</span>
-                                            <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-purple-500/20 text-purple-300">
-                                                {agendaComparisonStats.scheduledPercent}%
-                                            </span>
-                                        </div>
-                                        <div className="text-lg font-black text-purple-400 mt-0.5">
-                                            {agendaComparisonStats.scheduledCount} <span className="text-xs font-normal text-purple-300/70">sessões</span>
-                                        </div>
-                                        <div className="text-xs text-purple-300 font-semibold mt-0.5">
-                                            R$ {agendaComparisonStats.scheduledGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                        </div>
-                                    </div>
+                                    <p className="text-xs text-slate-500 mt-0.5">
+                                        Cruzamento em tempo real de sessões agendadas, confirmadas e realizadas no período de {formatDateBR(periodStart)} à {formatDateBR(periodEnd)}.
+                                    </p>
                                 </div>
                             </div>
 
-                            <div className="bg-white rounded-2xl border border-gray-200/80 shadow-xs overflow-hidden space-y-0">
-                                {/* Cabeçalho da Folha com Seletor de Categoria */}
-                                <div className="px-6 py-4 border-b border-gray-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-gray-50/50">
-                                    <div>
-                                        <div className="flex items-center gap-2">
-                                            <ShieldCheck className="w-5 h-5 text-blue-600" />
-                                            <h2 className="text-base font-bold text-gray-900">
-                                                Conferência de Folha & Fechamento Financeiro
-                                            </h2>
-                                        </div>
-                                        <p className="text-xs text-gray-500 mt-0.5">
-                                            Folhas separadas por categoria: Corpo Clínico (produção/comissão) e Recepção/Secretárias (salário fixo e vales).
-                                        </p>
-                                    </div>
+                            {/* Seletor de Base de Cálculo da Folha */}
+                            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200">
+                                <span className="text-[10px] uppercase font-bold text-slate-500 px-2">Base Folha:</span>
+                                <button
+                                    type="button"
+                                    onClick={() => setPayrollBaseFilter('realized')}
+                                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                                        payrollBaseFilter === 'realized'
+                                            ? 'bg-white text-slate-900 shadow-xs font-bold'
+                                            : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                    title="Calcula a folha estritamente com as sessões realizadas ou canceladas em cima da hora"
+                                >
+                                    Realizadas ({agendaComparisonStats.realizedCount}) · R$ {agendaComparisonStats.realizedGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setPayrollBaseFilter('confirmed_realized')}
+                                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                                        payrollBaseFilter === 'confirmed_realized'
+                                            ? 'bg-white text-blue-700 shadow-xs font-bold'
+                                            : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                    title="Inclui também sessões com confirmação de presença do paciente"
+                                >
+                                    Confirmadas ({agendaComparisonStats.realizedCount + agendaComparisonStats.confirmedCount}) · R$ {(agendaComparisonStats.realizedGross + agendaComparisonStats.confirmedGross).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setPayrollBaseFilter('all')}
+                                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                                        payrollBaseFilter === 'all'
+                                            ? 'bg-white text-emerald-700 shadow-xs font-bold'
+                                            : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                    title="Projeta o valor total considerando toda a agenda do mês"
+                                >
+                                    Toda a Agenda ({agendaComparisonStats.totalCount}) · R$ {agendaComparisonStats.totalGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </button>
+                            </div>
+                        </div>
 
-                                    <div className="flex flex-wrap items-center gap-2.5">
-                                        {/* Seletor de Categoria: Corpo Clínico vs Recepção & Secretárias */}
-                                        <div className="flex items-center bg-gray-200/70 p-1 rounded-xl">
-                                            <button
-                                                type="button"
-                                                onClick={() => setPayrollStaffType('clinical')}
-                                                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                                                    payrollStaffType === 'clinical'
-                                                        ? 'bg-white text-blue-700 shadow-xs'
-                                                        : 'text-gray-600 hover:text-gray-900'
-                                                }`}
-                                            >
-                                                <UserCheck className="w-3.5 h-3.5 text-blue-600" />
-                                                <span>Corpo Clínico ({clinicalPayrollStats.length})</span>
-                                            </button>
-
-                                            <button
-                                                type="button"
-                                                onClick={() => setPayrollStaffType('secretaries')}
-                                                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                                                    payrollStaffType === 'secretaries'
-                                                        ? 'bg-white text-purple-700 shadow-xs'
-                                                        : 'text-gray-600 hover:text-gray-900'
-                                                }`}
-                                            >
-                                                <Briefcase className="w-3.5 h-3.5 text-purple-600" />
-                                                <span>Recepção & Secretárias ({secretaryPayrollStats.length})</span>
-                                            </button>
-
-                                            <button
-                                                type="button"
-                                                onClick={() => setPayrollStaffType('all')}
-                                                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                                                    payrollStaffType === 'all'
-                                                        ? 'bg-white text-gray-900 shadow-xs'
-                                                        : 'text-gray-600 hover:text-gray-900'
-                                                }`}
-                                            >
-                                                <span>Ver Todos ({clinicalPayrollStats.length + secretaryPayrollStats.length})</span>
-                                            </button>
-                                        </div>
-
-                                        <button
-                                            onClick={() => handleOpenExportForProf(undefined)}
-                                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-white text-gray-700 border border-gray-300 hover:bg-gray-50 transition-colors cursor-pointer"
-                                        >
-                                            <Download className="w-3.5 h-3.5 text-gray-500" />
-                                            <span>Exportar Relatório</span>
-                                        </button>
-                                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200" title="Período contábil mensal">
-                                            <Clock className="w-3.5 h-3.5" />
-                                            {formatDateBR(periodStart)} à {formatDateBR(periodEnd)}
-                                        </span>
-                                    </div>
+                        {/* Métricas da Agenda */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-4">
+                            <div className="bg-slate-50/70 rounded-xl p-3 border border-slate-200/60">
+                                <div className="text-[11px] font-medium text-slate-500">Total na Agenda</div>
+                                <div className="text-base font-bold text-slate-900 mt-0.5">
+                                    {agendaComparisonStats.totalCount} <span className="text-xs font-normal text-slate-400">sessões</span>
                                 </div>
+                                <div className="text-xs text-slate-600 font-mono mt-0.5">
+                                    R$ {agendaComparisonStats.totalGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </div>
+                            </div>
+
+                            <div className="bg-emerald-50/40 rounded-xl p-3 border border-emerald-100">
+                                <div className="text-[11px] font-semibold text-emerald-800 flex items-center justify-between">
+                                    <span>Realizadas / Cobradas</span>
+                                    <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800">
+                                        {agendaComparisonStats.realizedPercent}%
+                                    </span>
+                                </div>
+                                <div className="text-base font-bold text-emerald-950 mt-0.5">
+                                    {agendaComparisonStats.realizedCount} <span className="text-xs font-normal text-emerald-700/70">sessões</span>
+                                </div>
+                                <div className="text-xs text-emerald-800 font-mono font-medium mt-0.5">
+                                    R$ {agendaComparisonStats.realizedGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </div>
+                            </div>
+
+                            <div className="bg-blue-50/40 rounded-xl p-3 border border-blue-100">
+                                <div className="text-[11px] font-semibold text-blue-800 flex items-center justify-between">
+                                    <span>Confirmadas</span>
+                                    <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-blue-100 text-blue-800">
+                                        {agendaComparisonStats.confirmedPercent}%
+                                    </span>
+                                </div>
+                                <div className="text-base font-bold text-blue-950 mt-0.5">
+                                    {agendaComparisonStats.confirmedCount} <span className="text-xs font-normal text-blue-700/70">sessões</span>
+                                </div>
+                                <div className="text-xs text-blue-800 font-mono font-medium mt-0.5">
+                                    R$ {agendaComparisonStats.confirmedGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </div>
+                            </div>
+
+                            <div className="bg-slate-50/70 rounded-xl p-3 border border-slate-200/60">
+                                <div className="text-[11px] font-semibold text-slate-700 flex items-center justify-between">
+                                    <span>Agendadas (Aguardando)</span>
+                                    <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-slate-200 text-slate-700">
+                                        {agendaComparisonStats.scheduledPercent}%
+                                    </span>
+                                </div>
+                                <div className="text-base font-bold text-slate-900 mt-0.5">
+                                    {agendaComparisonStats.scheduledCount} <span className="text-xs font-normal text-slate-400">sessões</span>
+                                </div>
+                                <div className="text-xs text-slate-600 font-mono mt-0.5">
+                                    R$ {agendaComparisonStats.scheduledGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden space-y-0">
+                        {/* Cabeçalho da Folha com Busca e Filtros */}
+                        <div className="px-6 py-4 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-50/50">
+                            <div>
+                                <div className="flex items-center gap-2">
+                                    <ShieldCheck className="w-5 h-5 text-blue-600" />
+                                    <h2 className="text-base font-bold text-slate-900">
+                                        Conferência de Folha & Fechamento Financeiro
+                                    </h2>
+                                </div>
+                                <p className="text-xs text-slate-500 mt-0.5">
+                                    Folhas separadas por categoria: Corpo Clínico (produção/comissão) e Recepção/Secretárias (salário fixo e vales).
+                                </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2.5">
+                                {/* Campo de Busca por Profissional */}
+                                <div className="relative">
+                                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                                    <input
+                                        type="text"
+                                        placeholder="Buscar colaborador..."
+                                        value={profSearch}
+                                        onChange={(e) => setProfSearch(e.target.value)}
+                                        className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-500 w-44 sm:w-52"
+                                    />
+                                    {profSearch && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setProfSearch('')}
+                                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                                        >
+                                            <X className="w-3 h-3" />
+                                        </button>
+                                    )}
+                                </div>
+
+                                {/* Toggle: Apenas com Movimentação */}
+                                <button
+                                    type="button"
+                                    onClick={() => setOnlyActive(!onlyActive)}
+                                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer border ${
+                                        onlyActive
+                                            ? 'bg-blue-50 text-blue-700 border-blue-200 font-bold'
+                                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                                    }`}
+                                    title="Oculta profissionais sem atendimentos, comissões ou fixo no mês"
+                                >
+                                    <Filter className="w-3 h-3" />
+                                    <span>{onlyActive ? 'Com Movimento' : 'Todos'}</span>
+                                </button>
+
+                                {/* Seletor de Categoria */}
+                                <div className="flex items-center bg-slate-200/70 p-1 rounded-xl">
+                                    <button
+                                        type="button"
+                                        onClick={() => setPayrollStaffType('clinical')}
+                                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                                            payrollStaffType === 'clinical'
+                                                ? 'bg-white text-blue-700 shadow-xs font-bold'
+                                                : 'text-slate-600 hover:text-slate-900'
+                                        }`}
+                                    >
+                                        <UserCheck className="w-3.5 h-3.5 text-blue-600" />
+                                        <span>Corpo Clínico ({filteredClinicalPayroll.length})</span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => setPayrollStaffType('secretaries')}
+                                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                                            payrollStaffType === 'secretaries'
+                                                ? 'bg-white text-purple-700 shadow-xs font-bold'
+                                                : 'text-slate-600 hover:text-slate-900'
+                                        }`}
+                                    >
+                                        <Briefcase className="w-3.5 h-3.5 text-purple-600" />
+                                        <span>Recepção & Secretárias ({filteredSecretaryPayroll.length})</span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => setPayrollStaffType('all')}
+                                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                                            payrollStaffType === 'all'
+                                                ? 'bg-white text-slate-900 shadow-xs font-bold'
+                                                : 'text-slate-600 hover:text-slate-900'
+                                        }`}
+                                    >
+                                        <span>Ver Todos ({filteredClinicalPayroll.length + filteredSecretaryPayroll.length})</span>
+                                    </button>
+                                </div>
+
+                                <button
+                                    onClick={() => handleOpenExportForProf(undefined)}
+                                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 transition-colors cursor-pointer"
+                                >
+                                    <Download className="w-3.5 h-3.5 text-slate-500" />
+                                    <span>Exportar Relatório</span>
+                                </button>
+                                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200" title="Período contábil mensal">
+                                    <Clock className="w-3.5 h-3.5" />
+                                    {formatDateBR(periodStart)} à {formatDateBR(periodEnd)}
+                                </span>
+                            </div>
+                        </div>
 
                                 {/* TABELA 1: CORPO CLÍNICO */}
                                 {(payrollStaffType === 'clinical' || payrollStaffType === 'all') && (
@@ -1012,7 +1084,7 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                         {payrollStaffType === 'all' && (
                                             <div className="px-6 py-2.5 bg-blue-50/40 border-b border-gray-100 flex items-center gap-2 text-xs font-bold text-blue-900">
                                                 <UserCheck className="w-4 h-4 text-blue-600" />
-                                                <span>Corpo Clínico — Fisioterapeutas & Sócios ({clinicalPayrollStats.length})</span>
+                                                <span>Corpo Clínico — Fisioterapeutas & Sócios ({filteredClinicalPayroll.length})</span>
                                             </div>
                                         )}
                                         <div className="overflow-x-auto min-h-[220px]">
@@ -1032,8 +1104,8 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                     </tr>
                                                 </thead>
                                                 <tbody className="divide-y divide-gray-100 text-xs">
-                                                    {clinicalPayrollStats.length > 0 ? (
-                                                        clinicalPayrollStats.map((item, index, filteredArr) => {
+                                                    {filteredClinicalPayroll.length > 0 ? (
+                                                        filteredClinicalPayroll.map((item, index, filteredArr) => {
                                                             const prof = item.professional;
                                                             const payment = item.existingPayment;
                                                             const isPaid = payment?.status === 'paid';
@@ -1041,21 +1113,18 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                             const isLastRow = index >= filteredArr.length - 2 && filteredArr.length > 2;
 
                                                             const regimeBadge = {
-                                                                socio: { label: 'Sócio', color: 'bg-amber-100 text-amber-900 border-amber-300' },
+                                                                socio: { label: 'Sócio', color: 'bg-amber-50 text-amber-800 border-amber-200' },
                                                                 pj: { label: 'PJ', color: 'bg-purple-50 text-purple-700 border-purple-200' },
                                                                 clt: { label: 'CLT', color: 'bg-blue-50 text-blue-700 border-blue-200' },
                                                                 partnership: { label: 'Parceria', color: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
                                                             }[prof.contractType || 'pj'] || { label: 'PJ', color: 'bg-gray-100 text-gray-700' };
 
                                                             return (
-                                                                <tr key={prof.id} className="hover:bg-blue-50/30 transition-colors">
+                                                                <tr key={prof.id} className="hover:bg-slate-50/70 transition-colors">
                                                                     {/* Profissional & Regime */}
                                                                     <td className="py-2.5 px-2.5">
                                                                         <div className="flex items-center gap-2">
-                                                                            <div
-                                                                                className="w-7 h-7 rounded-lg flex items-center justify-center text-white font-bold text-xs shadow-xs shrink-0 overflow-hidden"
-                                                                                style={{ backgroundColor: prof.color || '#2563EB' }}
-                                                                            >
+                                                                            <div className="w-7 h-7 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 font-bold text-xs flex items-center justify-center shrink-0 overflow-hidden">
                                                                                 {prof.avatarUrl ? (
                                                                                     <img src={prof.avatarUrl} alt={prof.name} className="w-full h-full object-cover" />
                                                                                 ) : (
@@ -1077,14 +1146,25 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                                     </td>
 
                                                                     {/* Produção Bruta */}
-                                                                    <td className="py-2.5 px-2 text-right font-bold text-gray-900 whitespace-nowrap text-xs">
-                                                                        R$ {item.grossProduction.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                    <td className="py-2.5 px-2 text-right whitespace-nowrap text-xs">
+                                                                        {item.grossProduction > 0 ? (
+                                                                            <span className="font-bold text-slate-900 font-mono">
+                                                                                R$ {item.grossProduction.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                            </span>
+                                                                        ) : (
+                                                                            <span className="text-slate-400 font-mono">R$ 0,00</span>
+                                                                        )}
+                                                                        {item.projectedGross > item.grossProduction && (
+                                                                            <div className="text-[10px] text-slate-500 font-mono font-medium" title="Projeção total de atendimentos na agenda">
+                                                                                Proj: R$ {item.projectedGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                            </div>
+                                                                        )}
                                                                     </td>
 
                                                                     {/* Sessões Realizadas e Comparativo Agenda */}
                                                                     <td className="py-2.5 px-1.5 text-center whitespace-nowrap">
                                                                         <div className="inline-flex flex-col items-center">
-                                                                            <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10px]" title="Sessões realizadas no período">
+                                                                            <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${item.realizedCount > 0 ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-gray-50 text-gray-400 border border-gray-200'}`} title="Sessões realizadas no período">
                                                                                 {item.realizedCount} real.
                                                                             </span>
                                                                             <div className="flex items-center gap-1 mt-0.5">
@@ -1108,41 +1188,95 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                                     </td>
 
                                                                     {/* Comissões Produzidas */}
-                                                                    <td className="py-2.5 px-2 text-right font-semibold text-blue-700 whitespace-nowrap text-xs">
-                                                                        R$ {item.totalCommission.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                                                        {prof.services && prof.services.length > 0 && (
+                                                                    <td className="py-2.5 px-2 text-right whitespace-nowrap text-xs">
+                                                                        {item.totalCommission > 0 ? (
+                                                                            <span className="font-semibold text-blue-700 font-mono">
+                                                                                R$ {item.totalCommission.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                            </span>
+                                                                        ) : (
+                                                                            <span className="text-slate-400 font-mono">R$ 0,00</span>
+                                                                        )}
+                                                                        {item.projectedCommission > item.totalCommission && (
+                                                                            <div className="text-[10px] text-blue-600 font-mono font-medium" title="Comissão total projetada na agenda">
+                                                                                Proj: R$ {item.projectedCommission.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                            </div>
+                                                                        )}
+                                                                        {prof.services && prof.services.length > 0 ? (
                                                                             <div className="text-[9px] text-gray-400 font-normal">
                                                                                 {prof.services.length} serv.
+                                                                            </div>
+                                                                        ) : item.hasMissingCommissionRule ? (
+                                                                            <div className="text-[9px] text-amber-600 font-semibold" title="Configure os percentuais em Equipe → Serviços & Comissões">
+                                                                                Config. comissão
+                                                                            </div>
+                                                                        ) : null}
+                                                                    </td>
+
+                                                                    {/* Margem Retida da Clínica */}
+                                                                    <td className="py-2.5 px-2 text-right whitespace-nowrap text-xs">
+                                                                        {item.clinicRetainedMargin > 0 ? (
+                                                                            <span className="font-semibold text-emerald-700 font-mono">
+                                                                                R$ {item.clinicRetainedMargin.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                            </span>
+                                                                        ) : (
+                                                                            <span className="text-slate-400 font-mono">R$ 0,00</span>
+                                                                        )}
+                                                                        {item.projectedClinicMargin > item.clinicRetainedMargin && (
+                                                                            <div className="text-[10px] text-emerald-600 font-mono font-medium" title="Margem total projetada para a clínica">
+                                                                                Proj: R$ {item.projectedClinicMargin.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                                                                             </div>
                                                                         )}
                                                                     </td>
 
-                                                                    {/* Margem Retida da Clínica */}
-                                                                    <td className="py-2.5 px-2 text-right font-bold text-emerald-700 whitespace-nowrap text-xs">
-                                                                        R$ {item.clinicRetainedMargin.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                                                    </td>
-
                                                                     {/* Salário Base CLT / Pró-labore */}
                                                                     <td className="py-2.5 px-1.5 text-right font-medium text-gray-600 whitespace-nowrap text-xs">
-                                                                        {item.baseSalary > 0
-                                                                            ? `R$ ${item.baseSalary.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
-                                                                            : <span className="text-gray-400">-</span>
-                                                                        }
+                                                                        <div className="inline-flex items-center justify-end gap-1">
+                                                                            <span>
+                                                                                {item.baseSalary > 0
+                                                                                    ? <span className="font-mono text-slate-800">R$ {item.baseSalary.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
+                                                                                    : <span className="text-gray-400">-</span>
+                                                                                }
+                                                                            </span>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => {
+                                                                                    setEditingSalaryProf({
+                                                                                        id: prof.id,
+                                                                                        name: prof.name,
+                                                                                        baseSalary: item.baseSalary || 0
+                                                                                    });
+                                                                                    setTempSalaryValue(String(item.baseSalary || 0));
+                                                                                }}
+                                                                                className="p-1 text-gray-300 hover:text-blue-600 hover:bg-blue-50 rounded-md transition-colors cursor-pointer"
+                                                                                title="Ajustar salário fixo / pró-labore"
+                                                                            >
+                                                                                <Edit className="w-3 h-3" />
+                                                                            </button>
+                                                                        </div>
                                                                     </td>
 
                                                                     {/* Vales Descontados */}
-                                                                    <td className="py-2.5 px-1.5 text-right font-bold text-amber-600 whitespace-nowrap text-xs">
+                                                                    <td className="py-2.5 px-1.5 text-right whitespace-nowrap text-xs">
                                                                         {item.totalAdvances > 0
-                                                                            ? `- R$ ${item.totalAdvances.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
-                                                                            : <span className="text-gray-400">-</span>
+                                                                            ? <span className="font-bold text-amber-600 font-mono">- R$ {item.totalAdvances.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
+                                                                            : <span className="text-gray-400 font-mono">-</span>
                                                                         }
                                                                     </td>
 
                                                                     {/* Líquido Devido */}
                                                                     <td className="py-2.5 px-2 text-right whitespace-nowrap text-xs">
-                                                                        <span className="font-black text-emerald-600">
-                                                                            R$ {item.netAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                                                        </span>
+                                                                        {item.netAmount > 0 ? (
+                                                                            <span className="font-bold text-emerald-700 font-mono">
+                                                                                R$ {item.netAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                            </span>
+                                                                        ) : (
+                                                                            <span className="text-slate-400 font-mono">R$ 0,00</span>
+                                                                        )}
+                                                                        {item.projectedNetAmount > item.netAmount && (
+                                                                            <div className="text-[10px] text-emerald-700 font-mono font-medium" title="Líquido total projetado (Fixo + Toda a Agenda - Vales)">
+                                                                                Proj: R$ {item.projectedNetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                            </div>
+                                                                        )}
                                                                         {item.totalClinicFee > 0 && (
                                                                             <div className="text-[9px] text-purple-600 font-medium">
                                                                                 Taxa: -R$ {item.totalClinicFee.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
@@ -1153,17 +1287,19 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                                     {/* Status */}
                                                                     <td className="py-2.5 px-1.5 text-center whitespace-nowrap">
                                                                         {isPaid ? (
-                                                                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                                                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                                                                 Quitado
                                                                             </span>
                                                                         ) : isPendingPayment ? (
-                                                                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-800">
+                                                                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
                                                                                 Aguardando
                                                                             </span>
-                                                                        ) : (
-                                                                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                                                                        ) : item.netAmount > 0 ? (
+                                                                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
                                                                                 Pendente
                                                                             </span>
+                                                                        ) : (
+                                                                            <span className="text-slate-400 font-medium text-xs">-</span>
                                                                         )}
                                                                     </td>
 
@@ -1209,8 +1345,8 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                                                         >
                                                                                             <Eye className="w-4 h-4 text-blue-600 shrink-0" />
                                                                                             <div>
-                                                                                                <div className="font-bold text-gray-900">Conferir Sessões</div>
-                                                                                                <div className="text-[10px] text-gray-400 font-normal">Auditar atendimentos e pacotes</div>
+                                                                                                <div className="font-bold text-gray-900">Conferir Folha (Planilha)</div>
+                                                                                                <div className="text-[10px] text-gray-400 font-normal">Auditar por clientes, pacotes e sessões</div>
                                                                                             </div>
                                                                                         </button>
 
@@ -1233,21 +1369,54 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
 
                                                                                     <div className="py-1">
                                                                                         {payment && !isPaid ? (
-                                                                                            <button
-                                                                                                type="button"
-                                                                                                onClick={(e) => {
-                                                                                                    e.stopPropagation();
-                                                                                                    setOpenActionMenuProfId(null);
-                                                                                                    handleMarkPaymentAsPaid(payment);
-                                                                                                }}
-                                                                                                className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 transition-colors cursor-pointer"
-                                                                                            >
-                                                                                                <DollarSign className="w-4 h-4 text-emerald-600 shrink-0" />
-                                                                                                <div>
-                                                                                                    <div className="font-bold text-emerald-700">Liquidar Pagamento</div>
-                                                                                                    <div className="text-[10px] text-emerald-600/70 font-normal">Marcar como quitado</div>
-                                                                                                </div>
-                                                                                            </button>
+                                                                                            <>
+                                                                                                <button
+                                                                                                    type="button"
+                                                                                                    onClick={(e) => {
+                                                                                                        e.stopPropagation();
+                                                                                                        setOpenActionMenuProfId(null);
+                                                                                                        handleMarkPaymentAsPaid(payment);
+                                                                                                    }}
+                                                                                                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 transition-colors cursor-pointer"
+                                                                                                >
+                                                                                                    <DollarSign className="w-4 h-4 text-emerald-600 shrink-0" />
+                                                                                                    <div>
+                                                                                                        <div className="font-bold text-emerald-700">Liquidar Pagamento</div>
+                                                                                                        <div className="text-[10px] text-emerald-600/70 font-normal">Marcar como quitado</div>
+                                                                                                    </div>
+                                                                                                </button>
+                                                                                                <button
+                                                                                                    type="button"
+                                                                                                    onClick={(e) => {
+                                                                                                        e.stopPropagation();
+                                                                                                        setOpenActionMenuProfId(null);
+                                                                                                        setConfirmModal({
+                                                                                                            isOpen: true,
+                                                                                                            title: 'Cancelar / Reabrir Fechamento',
+                                                                                                            description: `Deseja cancelar o fechamento pendente de ${prof.name} (R$ ${(payment.netAmount ?? payment.totalAmount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}) para refazer a conferência?`,
+                                                                                                            onConfirm: async () => {
+                                                                                                                try {
+                                                                                                                    await paymentsApi.cancel(payment.id);
+                                                                                                                    toast.success(`Fechamento pendente de ${prof.name} cancelado e reaberto.`);
+                                                                                                                    await loadData();
+                                                                                                                } catch (err) {
+                                                                                                                    console.error(err);
+                                                                                                                    toast.error('Erro ao cancelar fechamento pendente');
+                                                                                                                } finally {
+                                                                                                                    closeConfirmModal();
+                                                                                                                }
+                                                                                                            }
+                                                                                                        });
+                                                                                                    }}
+                                                                                                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
+                                                                                                >
+                                                                                                    <Trash2 className="w-4 h-4 text-red-500 shrink-0" />
+                                                                                                    <div>
+                                                                                                        <div className="font-bold text-red-700">Reabrir Fechamento</div>
+                                                                                                        <div className="text-[10px] text-red-500/80 font-normal">Cancelar pendência e recalcular</div>
+                                                                                                    </div>
+                                                                                                </button>
+                                                                                            </>
                                                                                         ) : isPaid ? (
                                                                                             <div className="px-3.5 py-2 flex items-center gap-2 text-xs text-emerald-600 font-semibold bg-emerald-50/50">
                                                                                                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -1283,8 +1452,8 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                         })
                                                     ) : (
                                                         <tr>
-                                                            <td colSpan={10} className="py-12 text-center text-gray-400">
-                                                                Nenhum profissional do corpo clínico ativo com atendimentos ou folha no período.
+                                                            <td colSpan={10} className="py-12 text-center text-slate-400 text-xs">
+                                                                Nenhum profissional do corpo clínico encontrado com os filtros selecionados.
                                                             </td>
                                                         </tr>
                                                     )}
@@ -1300,7 +1469,7 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                         <div className="px-6 py-3 bg-purple-50/60 border-b border-purple-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                                             <div className="flex items-center gap-2 text-xs font-bold text-purple-950">
                                                 <Briefcase className="w-4 h-4 text-purple-600" />
-                                                <span>Recepção & Secretárias — Administrativo CLT ({secretaryPayrollStats.length})</span>
+                                                <span>Recepção & Secretárias — Administrativo CLT ({filteredSecretaryPayroll.length})</span>
                                             </div>
                                             <span className="text-[11px] text-purple-700 font-medium">
                                                 Cálculo simplificado: <strong>Salário Fixo Mensal</strong> menos <strong>Vales e Adiantamentos</strong>
@@ -1322,8 +1491,8 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                     </tr>
                                                 </thead>
                                                 <tbody className="divide-y divide-gray-100 text-xs">
-                                                    {secretaryPayrollStats.length > 0 ? (
-                                                        secretaryPayrollStats.map((item, index, filteredArr) => {
+                                                    {filteredSecretaryPayroll.length > 0 ? (
+                                                        filteredSecretaryPayroll.map((item, index, filteredArr) => {
                                                             const prof = item.professional;
                                                             const payment = item.existingPayment;
                                                             const isPaid = payment?.status === 'paid';
@@ -1336,14 +1505,11 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                                 .join(', ') || (selectedUnit !== 'ALL' ? units.find(u => u.id === selectedUnit)?.name : 'Todas as Unidades');
 
                                                             return (
-                                                                <tr key={prof.id} className="hover:bg-purple-50/30 transition-colors">
+                                                                <tr key={prof.id} className="hover:bg-slate-50/70 transition-colors">
                                                                     {/* Colaboradora */}
                                                                     <td className="py-3 px-3">
                                                                         <div className="flex items-center gap-2.5">
-                                                                            <div
-                                                                                className="w-8 h-8 rounded-xl flex items-center justify-center text-white font-bold text-xs shadow-xs shrink-0 overflow-hidden"
-                                                                                style={{ backgroundColor: prof.color || '#7C3AED' }}
-                                                                            >
+                                                                            <div className="w-7 h-7 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 font-bold text-xs flex items-center justify-center shrink-0 overflow-hidden">
                                                                                 {prof.avatarUrl ? (
                                                                                     <img src={prof.avatarUrl} alt={prof.name} className="w-full h-full object-cover" />
                                                                                 ) : (
@@ -1379,8 +1545,8 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                                     {/* Salário Fixo Mensal (com lápis para edição rápida) */}
                                                                     <td className="py-3 px-3 text-right whitespace-nowrap">
                                                                         <div className="inline-flex items-center gap-1.5">
-                                                                            <span className="font-bold text-gray-900 text-xs">
-                                                                                R$ {(item.baseSalary || 1800).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                            <span className="font-bold text-slate-900 text-xs font-mono">
+                                                                                R$ {(item.baseSalary || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                                                                             </span>
                                                                             <button
                                                                                 type="button"
@@ -1388,9 +1554,9 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                                                     setEditingSalaryProf({
                                                                                         id: prof.id,
                                                                                         name: prof.name,
-                                                                                        baseSalary: item.baseSalary || 1800
+                                                                                        baseSalary: item.baseSalary || 0
                                                                                     });
-                                                                                    setTempSalaryValue(String(item.baseSalary || 1800));
+                                                                                    setTempSalaryValue(String(item.baseSalary || 0));
                                                                                 }}
                                                                                 className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-md transition-colors cursor-pointer"
                                                                                 title="Ajustar salário fixo mensal"
@@ -1403,35 +1569,41 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                                     {/* Vales Descontados */}
                                                                     <td className="py-3 px-3 text-right whitespace-nowrap">
                                                                         {item.totalAdvances > 0 ? (
-                                                                            <span className="font-bold text-amber-600 text-xs bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
+                                                                            <span className="font-bold text-amber-600 text-xs font-mono">
                                                                                 - R$ {item.totalAdvances.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                                                                             </span>
                                                                         ) : (
-                                                                            <span className="text-gray-400">—</span>
+                                                                            <span className="text-slate-400 font-mono text-xs">-</span>
                                                                         )}
                                                                     </td>
 
                                                                     {/* Líquido a Pagar */}
                                                                     <td className="py-3 px-3 text-right whitespace-nowrap">
-                                                                        <span className="font-black text-emerald-600 text-sm">
-                                                                            R$ {item.netAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                                                        </span>
+                                                                        {item.netAmount > 0 ? (
+                                                                            <span className="font-bold text-emerald-700 text-xs font-mono">
+                                                                                R$ {item.netAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                            </span>
+                                                                        ) : (
+                                                                            <span className="text-slate-400 font-mono text-xs">R$ 0,00</span>
+                                                                        )}
                                                                     </td>
 
                                                                     {/* Status */}
                                                                     <td className="py-3 px-2 text-center whitespace-nowrap">
                                                                         {isPaid ? (
-                                                                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                                                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                                                                 Quitado
                                                                             </span>
                                                                         ) : isPendingPayment ? (
-                                                                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-800">
+                                                                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
                                                                                 Aguardando
                                                                             </span>
-                                                                        ) : (
-                                                                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                                                                        ) : item.netAmount > 0 ? (
+                                                                            <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
                                                                                 Pendente
                                                                             </span>
+                                                                        ) : (
+                                                                            <span className="text-slate-400 font-medium text-xs">-</span>
                                                                         )}
                                                                     </td>
 
@@ -1516,21 +1688,54 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
 
                                                                                     <div className="py-1">
                                                                                         {payment && !isPaid ? (
-                                                                                            <button
-                                                                                                type="button"
-                                                                                                onClick={(e) => {
-                                                                                                    e.stopPropagation();
-                                                                                                    setOpenActionMenuProfId(null);
-                                                                                                    handleMarkPaymentAsPaid(payment);
-                                                                                                }}
-                                                                                                className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 transition-colors cursor-pointer"
-                                                                                            >
-                                                                                                <DollarSign className="w-4 h-4 text-emerald-600 shrink-0" />
-                                                                                                <div>
-                                                                                                    <div className="font-bold text-emerald-700">Liquidar Pagamento</div>
-                                                                                                    <div className="text-[10px] text-emerald-600/70 font-normal">Marcar como quitado</div>
-                                                                                                </div>
-                                                                                            </button>
+                                                                                            <>
+                                                                                                <button
+                                                                                                    type="button"
+                                                                                                    onClick={(e) => {
+                                                                                                        e.stopPropagation();
+                                                                                                        setOpenActionMenuProfId(null);
+                                                                                                        handleMarkPaymentAsPaid(payment);
+                                                                                                    }}
+                                                                                                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 transition-colors cursor-pointer"
+                                                                                                >
+                                                                                                    <DollarSign className="w-4 h-4 text-emerald-600 shrink-0" />
+                                                                                                    <div>
+                                                                                                        <div className="font-bold text-emerald-700">Liquidar Pagamento</div>
+                                                                                                        <div className="text-[10px] text-emerald-600/70 font-normal">Marcar como quitado</div>
+                                                                                                    </div>
+                                                                                                </button>
+                                                                                                <button
+                                                                                                    type="button"
+                                                                                                    onClick={(e) => {
+                                                                                                        e.stopPropagation();
+                                                                                                        setOpenActionMenuProfId(null);
+                                                                                                        setConfirmModal({
+                                                                                                            isOpen: true,
+                                                                                                            title: 'Cancelar / Reabrir Fechamento',
+                                                                                                            description: `Deseja cancelar o fechamento pendente de ${prof.name} (R$ ${(payment.netAmount ?? payment.totalAmount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}) para refazer a conferência?`,
+                                                                                                            onConfirm: async () => {
+                                                                                                                try {
+                                                                                                                    await paymentsApi.cancel(payment.id);
+                                                                                                                    toast.success(`Fechamento pendente de ${prof.name} cancelado e reaberto.`);
+                                                                                                                    await loadData();
+                                                                                                                } catch (err) {
+                                                                                                                    console.error(err);
+                                                                                                                    toast.error('Erro ao cancelar fechamento pendente');
+                                                                                                                } finally {
+                                                                                                                    closeConfirmModal();
+                                                                                                                }
+                                                                                                            }
+                                                                                                        });
+                                                                                                    }}
+                                                                                                    className="w-full flex items-center gap-2.5 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
+                                                                                                >
+                                                                                                    <Trash2 className="w-4 h-4 text-red-500 shrink-0" />
+                                                                                                    <div>
+                                                                                                        <div className="font-bold text-red-700">Reabrir Fechamento</div>
+                                                                                                        <div className="text-[10px] text-red-500/80 font-normal">Cancelar pendência e recalcular</div>
+                                                                                                    </div>
+                                                                                                </button>
+                                                                                            </>
                                                                                         ) : isPaid ? (
                                                                                             <div className="px-3.5 py-2 flex items-center gap-2 text-xs text-emerald-600 font-semibold bg-emerald-50/50">
                                                                                                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -1580,254 +1785,266 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                     </div>
                 )}
 
-                    {/* SEÇÃO 2: VALES & ADIANTAMENTOS CONCEDIDOS */}
-                    <div className="bg-white rounded-2xl border border-gray-200/80 shadow-xs overflow-hidden">
-                        <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between bg-amber-50/30">
-                            <div>
-                                <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
-                                    <CreditCard className="w-4 h-4 text-amber-600" />
-                                    Vales & Adiantamentos Concedidos no Período
-                                </h3>
-                                <p className="text-xs text-gray-500">
-                                    Adiantamentos realizados à equipe que serão abatidos no fechamento mensal.
-                                </p>
+            {/* 2. ABA DE FLUXO DE CAIXA & LANÇAMENTOS */}
+            {activeTab === 'cashflow' && (
+                <div className="space-y-6">
+                    {/* KPI Cards em Grid de 5 Colunas */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+                        {/* 1. Receitas */}
+                        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
+                            <div className="flex items-center justify-between mb-2">
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Faturamento</span>
+                                <div className="p-1.5 bg-emerald-50 rounded-xl text-emerald-600">
+                                    <TrendingUp className="w-4 h-4" />
+                                </div>
                             </div>
+                            <div>
+                                <h3 className="text-xl font-bold font-mono text-slate-900">
+                                    R$ {totalRevenues.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </h3>
+                                <p className="text-[11px] text-slate-400 mt-0.5">{revenues.length} recebimento(s)</p>
+                            </div>
+                        </div>
+
+                        {/* 2. Despesas Gerais */}
+                        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
+                            <div className="flex items-center justify-between mb-2">
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Despesas Clínicas</span>
+                                <div className="p-1.5 bg-rose-50 rounded-xl text-rose-600">
+                                    <TrendingDown className="w-4 h-4" />
+                                </div>
+                            </div>
+                            <div>
+                                <h3 className="text-xl font-bold font-mono text-slate-900">
+                                    R$ {totalExpenses.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </h3>
+                                <p className="text-[11px] text-slate-400 mt-0.5">{expenses.length} lançamento(s)</p>
+                            </div>
+                        </div>
+
+                        {/* 3. Vales e Adiantamentos */}
+                        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
+                            <div className="flex items-center justify-between mb-2">
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Vales Concedidos</span>
+                                <div className="p-1.5 bg-amber-50 rounded-xl text-amber-600">
+                                    <CreditCard className="w-4 h-4" />
+                                </div>
+                            </div>
+                            <div>
+                                <h3 className="text-xl font-bold font-mono text-slate-900">
+                                    R$ {totalAdvancesGiven.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </h3>
+                                <p className="text-[11px] text-slate-400 mt-0.5">{advances.length} vale(s) no mês</p>
+                            </div>
+                        </div>
+
+                        {/* 4. Total a Pagar à Equipe */}
+                        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
+                            <div className="flex items-center justify-between mb-2">
+                                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Folha Liquidada</span>
+                                <div className="p-1.5 bg-blue-50 rounded-xl text-blue-600">
+                                    <Briefcase className="w-4 h-4" />
+                                </div>
+                            </div>
+                            <div>
+                                <h3 className="text-xl font-bold font-mono text-slate-900">
+                                    R$ {totalTeamPaid.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </h3>
+                                <p className="text-[11px] text-slate-400 mt-0.5">Total pago no período</p>
+                            </div>
+                        </div>
+
+                        {/* 5. Saldo Operacional */}
+                        <div className={`p-4 rounded-2xl border shadow-xs flex flex-col justify-between ${
+                            netOperatingBalance >= 0 ? 'bg-emerald-50/30 border-emerald-200' : 'bg-rose-50/30 border-rose-200'
+                        }`}>
+                            <div className="flex items-center justify-between mb-2">
+                                <span className={`text-[11px] font-bold uppercase tracking-wider ${
+                                    netOperatingBalance >= 0 ? 'text-emerald-800' : 'text-rose-800'
+                                }`}>Resultado Líquido</span>
+                                <div className={`p-1.5 rounded-lg ${
+                                    netOperatingBalance >= 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'
+                                }`}>
+                                    <DollarSign className="w-4 h-4" />
+                                </div>
+                            </div>
+                            <div>
+                                <h3 className={`text-xl font-bold font-mono ${
+                                    netOperatingBalance >= 0 ? 'text-emerald-800' : 'text-rose-800'
+                                }`}>
+                                    R$ {netOperatingBalance.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </h3>
+                                <p className="text-[11px] text-slate-500 mt-0.5">Saldo operacional da clínica</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Dashboard com Gráficos Opcionais */}
+                    {showCharts && (
+                        <div className="transition-all">
+                            <FinancialDashboard revenues={revenues} expenses={expenses} />
+                        </div>
+                    )}
+
+                    {/* Barra de Filtro e Ações de Caixa */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-xs">
+                        <div className="flex items-center gap-1.5 overflow-x-auto">
+                            <button
+                                type="button"
+                                onClick={() => setCashflowSection('all')}
+                                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                                    cashflowSection === 'all'
+                                        ? 'bg-slate-900 text-white shadow-xs font-bold'
+                                        : 'text-slate-600 hover:bg-slate-100'
+                                }`}
+                            >
+                                Todas as Movimentações
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setCashflowSection('revenues')}
+                                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                                    cashflowSection === 'revenues'
+                                        ? 'bg-emerald-600 text-white shadow-xs font-bold'
+                                        : 'text-slate-600 hover:bg-slate-100'
+                                }`}
+                            >
+                                <TrendingUp className="w-3.5 h-3.5" />
+                                <span>Receitas ({revenues.length})</span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setCashflowSection('expenses')}
+                                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                                    cashflowSection === 'expenses'
+                                        ? 'bg-rose-600 text-white shadow-xs font-bold'
+                                        : 'text-slate-600 hover:bg-slate-100'
+                                }`}
+                            >
+                                <TrendingDown className="w-3.5 h-3.5" />
+                                <span>Despesas ({expenses.length})</span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setCashflowSection('advances')}
+                                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                                    cashflowSection === 'advances'
+                                        ? 'bg-amber-600 text-white shadow-xs font-bold'
+                                        : 'text-slate-600 hover:bg-slate-100'
+                                }`}
+                            >
+                                <CreditCard className="w-3.5 h-3.5" />
+                                <span>Vales & Adiantamentos ({advances.length})</span>
+                            </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                            <button
+                                onClick={() => setShowRevenueModal(true)}
+                                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs"
+                            >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Nova Receita</span>
+                            </button>
+
+                            <button
+                                onClick={() => { setSelectedExpense(null); setShowExpenseModal(true); }}
+                                className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs"
+                            >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Nova Despesa</span>
+                            </button>
 
                             <button
                                 onClick={() => setShowAdvanceModal(true)}
-                                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs"
                             >
                                 <Plus className="w-3.5 h-3.5" />
                                 <span>Novo Vale</span>
                             </button>
                         </div>
-
-                        <div className="overflow-x-auto">
-                            <table className="w-full text-left text-xs">
-                                <thead>
-                                    <tr className="border-b border-gray-100 bg-gray-50/50 text-[10px] font-bold text-gray-500 uppercase">
-                                        <th className="py-2.5 px-4">Data</th>
-                                        <th className="py-2.5 px-4">Colaborador</th>
-                                        <th className="py-2.5 px-4">Descrição / Motivo</th>
-                                        <th className="py-2.5 px-4">Forma</th>
-                                        <th className="py-2.5 px-4 text-right">Valor</th>
-                                        <th className="py-2.5 px-4 text-center">Status</th>
-                                        <th className="py-2.5 px-4 text-center">Ações</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="divide-y divide-gray-100">
-                                    {advances.length > 0 ? (
-                                        advances.map(adv => {
-                                            const prof = professionals.find(p => p.id === adv.professionalId);
-                                            return (
-                                                <tr key={adv.id} className="hover:bg-gray-50/60">
-                                                    <td className="py-2.5 px-4 font-semibold text-gray-700">
-                                                        {formatDateBR(adv.advanceDate)}
-                                                    </td>
-                                                    <td className="py-2.5 px-4 font-bold text-gray-900">
-                                                        {prof?.name || 'Profissional'}
-                                                    </td>
-                                                    <td className="py-2.5 px-4 text-gray-600">
-                                                        {adv.description || 'Adiantamento salarial'}
-                                                    </td>
-                                                    <td className="py-2.5 px-4 uppercase text-[11px] font-bold text-gray-500">
-                                                        {adv.paymentMethod || 'PIX'}
-                                                    </td>
-                                                    <td className="py-2.5 px-4 text-right font-black text-amber-700">
-                                                        R$ {adv.amount.toFixed(2)}
-                                                    </td>
-                                                    <td className="py-2.5 px-4 text-center">
-                                                        <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold ${adv.status === 'deducted' ? 'bg-gray-100 text-gray-600' : 'bg-amber-100 text-amber-800'}`}>
-                                                            {adv.status === 'deducted' ? 'Deduzido na Folha' : 'Pendente de Abate'}
-                                                        </span>
-                                                    </td>
-                                                    <td className="py-2.5 px-4 text-center">
-                                                        {adv.status !== 'deducted' && (
-                                                            <button
-                                                                onClick={() => handleDeleteAdvance(adv.id)}
-                                                                className="text-gray-400 hover:text-red-600 p-1 rounded-lg hover:bg-red-50 transition-colors"
-                                                                title="Cancelar Vale"
-                                                            >
-                                                                <Trash2 className="w-3.5 h-3.5" />
-                                                            </button>
-                                                        )}
-                                                    </td>
-                                                </tr>
-                                            );
-                                        })
-                                    ) : (
-                                        <tr>
-                                            <td colSpan={7} className="py-6 text-center text-gray-400 text-xs">
-                                                Nenhum vale ou adiantamento concedido neste período.
-                                            </td>
-                                        </tr>
-                                    )}
-                                </tbody>
-                            </table>
-                        </div>
                     </div>
 
-                    {/* SEÇÃO 3: FLUXO DE CAIXA (RECEITAS & DESPESAS DO MÊS) */}
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                        {/* Tabela de Receitas */}
-                        <div className="bg-white rounded-2xl border border-gray-200/80 shadow-xs overflow-hidden flex flex-col">
-                            <div className="px-5 py-3.5 border-b border-gray-100 flex items-center justify-between bg-emerald-50/40">
-                                <div className="flex items-center gap-2">
-                                    <TrendingUp className="w-4 h-4 text-emerald-600" />
-                                    <h3 className="text-sm font-bold text-gray-900">Receitas Entrantes ({revenues.length})</h3>
+                    {/* TABELA: VALES & ADIANTAMENTOS CONCEDIDOS (Quando 'all' ou 'advances') */}
+                    {(cashflowSection === 'all' || cashflowSection === 'advances') && (
+                        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
+                            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-amber-50/30">
+                                <div>
+                                    <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                                        <CreditCard className="w-4 h-4 text-amber-600" />
+                                        Vales & Adiantamentos Concedidos ({advances.length})
+                                    </h3>
+                                    <p className="text-xs text-slate-500">
+                                        Adiantamentos realizados à equipe que serão abatidos no fechamento mensal.
+                                    </p>
                                 </div>
+
                                 <button
-                                    onClick={() => setShowRevenueModal(true)}
-                                    className="text-xs font-bold text-emerald-700 hover:text-emerald-800 flex items-center gap-1 cursor-pointer"
+                                    onClick={() => setShowAdvanceModal(true)}
+                                    className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
                                 >
                                     <Plus className="w-3.5 h-3.5" />
-                                    Nova Receita
+                                    <span>Novo Vale</span>
                                 </button>
                             </div>
 
-                            <div className="flex-1 overflow-x-auto max-h-80 custom-scrollbar">
+                            <div className="overflow-x-auto">
                                 <table className="w-full text-left text-xs">
-                                    <thead className="bg-gray-50/70 text-[10px] font-bold text-gray-500 uppercase sticky top-0">
-                                        <tr>
-                                            <th className="py-2 px-2">Data</th>
-                                            <th className="py-2 px-2">Descrição</th>
-                                            <th className="py-2 px-2">Forma</th>
-                                            <th className="py-2 px-2 text-right">Bruto</th>
-                                            <th className="py-2 px-2 text-right">Líquido</th>
-                                            <th className="py-2 px-1 text-center">Ações</th>
+                                    <thead>
+                                        <tr className="border-b border-slate-100 bg-slate-50/50 text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                                            <th className="py-2.5 px-4">Data</th>
+                                            <th className="py-2.5 px-4">Colaborador</th>
+                                            <th className="py-2.5 px-4">Descrição / Motivo</th>
+                                            <th className="py-2.5 px-4">Forma</th>
+                                            <th className="py-2.5 px-4 text-right">Valor</th>
+                                            <th className="py-2.5 px-4 text-center">Status</th>
+                                            <th className="py-2.5 px-4 text-center">Ações</th>
                                         </tr>
                                     </thead>
-                                    <tbody className="divide-y divide-gray-100">
-                                        {revenues.length > 0 ? (
-                                            revenues.map(rev => {
-                                                const paymentMethodName = {
-                                                    PIX: 'PIX',
-                                                    CREDIT_CARD: 'Crédito',
-                                                    DEBIT_CARD: 'Débito',
-                                                    CASH: 'Dinheiro',
-                                                    BANK_TRANSFER: 'Transf.',
-                                                    BOLETO: 'Boleto'
-                                                }[rev.paymentMethod || 'PIX'] || rev.paymentMethod;
-
+                                    <tbody className="divide-y divide-slate-100">
+                                        {advances.length > 0 ? (
+                                            advances.map(adv => {
+                                                const prof = professionals.find(p => p.id === adv.professionalId);
                                                 return (
-                                                    <tr key={rev.id} className="hover:bg-gray-50/50">
-                                                        <td className="py-2 px-2 font-medium text-gray-600 whitespace-nowrap text-[11px]">
-                                                            {formatDateBR(rev.revenueDate)}
+                                                    <tr key={adv.id} className="hover:bg-slate-50/60 transition-colors">
+                                                        <td className="py-2.5 px-4 font-medium text-slate-700">
+                                                            {formatDateBR(adv.advanceDate)}
                                                         </td>
-                                                        <td className="py-2 px-2 font-semibold text-gray-900 text-xs">
-                                                            <div className="truncate max-w-[130px]" title={rev.description}>
-                                                                {rev.description}
-                                                            </div>
+                                                        <td className="py-2.5 px-4 font-bold text-slate-900">
+                                                            {prof?.name || 'Profissional'}
                                                         </td>
-                                                        <td className="py-2 px-2 text-[10px] font-bold text-gray-500 whitespace-nowrap">
-                                                            {paymentMethodName}
-                                                            {rev.feePercentage ? ` (${rev.feePercentage}%)` : ''}
+                                                        <td className="py-2.5 px-4 text-slate-600">
+                                                            {adv.description || 'Adiantamento salarial'}
                                                         </td>
-                                                        <td className="py-2 px-2 text-right font-medium text-gray-600 whitespace-nowrap text-xs">
-                                                            R$ {rev.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                        <td className="py-2.5 px-4 uppercase text-[11px] font-bold text-slate-500">
+                                                            {adv.paymentMethod || 'PIX'}
                                                         </td>
-                                                        <td className="py-2 px-2 text-right font-black text-emerald-600 whitespace-nowrap text-xs">
-                                                            R$ {(rev.netAmount ?? rev.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                        <td className="py-2.5 px-4 text-right font-bold font-mono text-amber-700">
+                                                            R$ {adv.amount.toFixed(2)}
                                                         </td>
-                                                        <td className="py-2 px-1 text-center whitespace-nowrap">
-                                                            <button
-                                                                onClick={() => handleDeleteRevenue(rev.id)}
-                                                                className="text-gray-400 hover:text-red-500 p-1 rounded-lg hover:bg-red-50 transition-colors"
-                                                                title="Excluir Receita"
-                                                            >
-                                                                <Trash2 className="w-3 h-3" />
-                                                            </button>
-                                                        </td>
-                                                    </tr>
-                                                );
-                                            })
-                                        ) : (
-                                            <tr>
-                                                <td colSpan={6} className="py-8 text-center text-gray-400 text-xs">
-                                                    Nenhuma receita lançada no período.
-                                                </td>
-                                            </tr>
-                                        )}
-                                    </tbody>
-                                </table>
-                            </div>
-                        </div>
-
-                        {/* Tabela de Despesas */}
-                        <div className="bg-white rounded-2xl border border-gray-200/80 shadow-xs overflow-hidden flex flex-col">
-                            <div className="px-5 py-3.5 border-b border-gray-100 flex items-center justify-between bg-red-50/40">
-                                <div className="flex items-center gap-2">
-                                    <TrendingDown className="w-4 h-4 text-red-600" />
-                                    <h3 className="text-sm font-bold text-gray-900">Despesas Clínicas ({expenses.length})</h3>
-                                </div>
-                                <button
-                                    onClick={() => { setSelectedExpense(null); setShowExpenseModal(true); }}
-                                    className="text-xs font-bold text-red-700 hover:text-red-800 flex items-center gap-1 cursor-pointer"
-                                >
-                                    <Plus className="w-3.5 h-3.5" />
-                                    Nova Despesa
-                                </button>
-                            </div>
-
-                            <div className="flex-1 overflow-x-auto max-h-80 custom-scrollbar">
-                                <table className="w-full text-left text-xs">
-                                    <thead className="bg-gray-50/70 text-[10px] font-bold text-gray-500 uppercase sticky top-0">
-                                        <tr>
-                                            <th className="py-2 px-2">Data</th>
-                                            <th className="py-2 px-2">Descrição</th>
-                                            <th className="py-2 px-2">Categoria</th>
-                                            <th className="py-2 px-2 text-right">Valor</th>
-                                            <th className="py-2 px-1 text-center">Ações</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-gray-100">
-                                        {expenses.length > 0 ? (
-                                            expenses.map(exp => {
-                                                const categoryName = {
-                                                    Maintenance: 'Manutenção',
-                                                    Utilities: 'Contas/Luz',
-                                                    Supplies: 'Insumos',
-                                                    Rent: 'Aluguel',
-                                                    Salaries: 'Salários',
-                                                    Marketing: 'Marketing',
-                                                    Taxes: 'Impostos',
-                                                    Other: 'Outros'
-                                                }[exp.category] || exp.category;
-
-                                                return (
-                                                    <tr key={exp.id} className="hover:bg-gray-50/50">
-                                                        <td className="py-2 px-2 font-medium text-gray-600 whitespace-nowrap text-[11px]">
-                                                            {formatDateBR(exp.expenseDate)}
-                                                        </td>
-                                                        <td className="py-2 px-2 font-semibold text-gray-900 text-xs">
-                                                            <div className="truncate max-w-[150px]" title={exp.description}>
-                                                                {exp.description}
-                                                            </div>
-                                                        </td>
-                                                        <td className="py-2 px-2 text-gray-500 text-[11px] whitespace-nowrap">
-                                                            <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-700 text-[10px] font-medium">
-                                                                {categoryName}
+                                                        <td className="py-2.5 px-4 text-center">
+                                                            <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold ${adv.status === 'deducted' ? 'bg-slate-100 text-slate-600' : 'bg-amber-100 text-amber-800'}`}>
+                                                                {adv.status === 'deducted' ? 'Deduzido na Folha' : 'Pendente de Abate'}
                                                             </span>
                                                         </td>
-                                                        <td className="py-2 px-2 text-right font-black text-red-600 whitespace-nowrap text-xs">
-                                                            R$ {exp.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                                        </td>
-                                                        <td className="py-2 px-1 text-center whitespace-nowrap">
-                                                            <button
-                                                                onClick={() => handleDeleteExpense(exp.id)}
-                                                                className="text-gray-400 hover:text-red-500 p-1 rounded-lg hover:bg-red-50 transition-colors"
-                                                                title="Excluir Despesa"
-                                                            >
-                                                                <Trash2 className="w-3 h-3" />
-                                                            </button>
+                                                        <td className="py-2.5 px-4 text-center">
+                                                            {adv.status !== 'deducted' && (
+                                                                <button
+                                                                    onClick={() => handleDeleteAdvance(adv.id)}
+                                                                    className="text-slate-400 hover:text-rose-600 p-1 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer"
+                                                                    title="Cancelar Vale"
+                                                                >
+                                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                                </button>
+                                                            )}
                                                         </td>
                                                     </tr>
                                                 );
                                             })
                                         ) : (
                                             <tr>
-                                                <td colSpan={5} className="py-8 text-center text-gray-400 text-xs">
-                                                    Nenhuma despesa lançada no período.
+                                                <td colSpan={7} className="py-8 text-center text-slate-400 text-xs">
+                                                    Nenhum vale ou adiantamento concedido neste período.
                                                 </td>
                                             </tr>
                                         )}
@@ -1835,8 +2052,209 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                 </table>
                             </div>
                         </div>
+                    )}
+
+                    {/* RECEITAS E DESPESAS (Layout 2 Colunas ou Específico) */}
+                    {(cashflowSection === 'all' || cashflowSection === 'revenues' || cashflowSection === 'expenses') && (
+                        <div className={`grid gap-6 ${cashflowSection === 'all' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'}`}>
+                            {/* Tabela de Receitas */}
+                            {(cashflowSection === 'all' || cashflowSection === 'revenues') && (
+                                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden flex flex-col">
+                                    <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between bg-emerald-50/40">
+                                        <div className="flex items-center gap-2">
+                                            <TrendingUp className="w-4 h-4 text-emerald-600" />
+                                            <h3 className="text-sm font-bold text-slate-900">Receitas Entrantes ({revenues.length})</h3>
+                                        </div>
+                                        <button
+                                            onClick={() => setShowRevenueModal(true)}
+                                            className="text-xs font-bold text-emerald-700 hover:text-emerald-800 flex items-center gap-1 cursor-pointer"
+                                        >
+                                            <Plus className="w-3.5 h-3.5" />
+                                            Nova Receita
+                                        </button>
+                                    </div>
+
+                                    <div className="flex-1 overflow-x-auto max-h-96 custom-scrollbar">
+                                        <table className="w-full text-left text-xs">
+                                            <thead className="bg-slate-50/70 text-[10px] font-bold text-slate-500 uppercase sticky top-0">
+                                                <tr>
+                                                    <th className="py-2.5 px-3">Data</th>
+                                                    <th className="py-2.5 px-3">Descrição</th>
+                                                    <th className="py-2.5 px-3">Forma</th>
+                                                    <th className="py-2.5 px-3 text-right">Bruto</th>
+                                                    <th className="py-2.5 px-3 text-right">Líquido</th>
+                                                    <th className="py-2.5 px-2 text-center">Ações</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-100">
+                                                {revenues.length > 0 ? (
+                                                    revenues.map(rev => {
+                                                        const pmKey = String(rev.paymentMethod || 'PIX').trim().toUpperCase();
+                                                        const paymentMethodName = {
+                                                            PIX: 'PIX',
+                                                            CREDIT_CARD: 'Crédito',
+                                                            CARTAO_CREDITO: 'Crédito',
+                                                            DEBIT_CARD: 'Débito',
+                                                            CARTAO_DEBITO: 'Débito',
+                                                            CASH: 'Dinheiro',
+                                                            DINHEIRO: 'Dinheiro',
+                                                            BANK_TRANSFER: 'Transf.',
+                                                            TED: 'Transf. / TED',
+                                                            BOLETO: 'Boleto',
+                                                            CONVENIO: 'Convênio',
+                                                            CHEQUE: 'Cheque'
+                                                        }[pmKey] || rev.paymentMethod;
+
+                                                        return (
+                                                            <tr key={rev.id} className="hover:bg-slate-50/50 transition-colors">
+                                                                <td className="py-2.5 px-3 font-medium text-slate-600 whitespace-nowrap text-[11px]">
+                                                                    {formatDateBR(rev.revenueDate)}
+                                                                </td>
+                                                                <td className="py-2.5 px-3 font-semibold text-slate-900 text-xs">
+                                                                    <div className="truncate max-w-[160px]" title={rev.description}>
+                                                                        {rev.description}
+                                                                    </div>
+                                                                </td>
+                                                                <td className="py-2.5 px-3 text-[10px] font-bold text-slate-500 whitespace-nowrap">
+                                                                    {paymentMethodName}
+                                                                    {rev.feePercentage ? ` (${rev.feePercentage}%)` : ''}
+                                                                </td>
+                                                                <td className="py-2.5 px-3 text-right font-mono text-slate-600 whitespace-nowrap text-xs">
+                                                                    R$ {rev.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                </td>
+                                                                <td className="py-2.5 px-3 text-right font-bold font-mono text-emerald-700 whitespace-nowrap text-xs">
+                                                                    R$ {(rev.netAmount ?? rev.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                </td>
+                                                                <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                                                                    <button
+                                                                        onClick={() => handleDeleteRevenue(rev.id)}
+                                                                        className="text-slate-400 hover:text-rose-600 p-1 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer"
+                                                                        title="Excluir Receita"
+                                                                    >
+                                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                                    </button>
+                                                                </td>
+                                                            </tr>
+                                                        );
+                                                    })
+                                                ) : (
+                                                    <tr>
+                                                        <td colSpan={6} className="py-8 text-center text-slate-400 text-xs">
+                                                            Nenhuma receita lançada no período.
+                                                        </td>
+                                                    </tr>
+                                                )}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Tabela de Despesas */}
+                            {(cashflowSection === 'all' || cashflowSection === 'expenses') && (
+                                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden flex flex-col">
+                                    <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between bg-rose-50/40">
+                                        <div className="flex items-center gap-2">
+                                            <TrendingDown className="w-4 h-4 text-rose-600" />
+                                            <h3 className="text-sm font-bold text-slate-900">Despesas Clínicas ({expenses.length})</h3>
+                                        </div>
+                                        <button
+                                            onClick={() => { setSelectedExpense(null); setShowExpenseModal(true); }}
+                                            className="text-xs font-bold text-rose-700 hover:text-rose-800 flex items-center gap-1 cursor-pointer"
+                                        >
+                                            <Plus className="w-3.5 h-3.5" />
+                                            Nova Despesa
+                                        </button>
+                                    </div>
+
+                                    <div className="flex-1 overflow-x-auto max-h-96 custom-scrollbar">
+                                        <table className="w-full text-left text-xs">
+                                            <thead className="bg-slate-50/70 text-[10px] font-bold text-slate-500 uppercase sticky top-0">
+                                                <tr>
+                                                    <th className="py-2.5 px-3">Data</th>
+                                                    <th className="py-2.5 px-3">Descrição</th>
+                                                    <th className="py-2.5 px-3">Categoria</th>
+                                                    <th className="py-2.5 px-3 text-right">Valor</th>
+                                                    <th className="py-2.5 px-2 text-center">Ações</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-100">
+                                                {expenses.length > 0 ? (
+                                                    expenses.map(exp => {
+                                                        const categoryName = {
+                                                            Maintenance: 'Manutenção',
+                                                            Utilities: 'Contas/Luz',
+                                                            Supplies: 'Insumos',
+                                                            Rent: 'Aluguel',
+                                                            Salaries: 'Salários',
+                                                            Marketing: 'Marketing',
+                                                            Taxes: 'Impostos',
+                                                            Other: 'Outros'
+                                                        }[exp.category] || exp.category;
+
+                                                        return (
+                                                            <tr key={exp.id} className="hover:bg-slate-50/50 transition-colors">
+                                                                <td className="py-2.5 px-3 font-medium text-slate-600 whitespace-nowrap text-[11px]">
+                                                                    {formatDateBR(exp.expenseDate)}
+                                                                </td>
+                                                                <td className="py-2.5 px-3 font-semibold text-slate-900 text-xs">
+                                                                    <div className="truncate max-w-[170px]" title={exp.description}>
+                                                                        {exp.description}
+                                                                    </div>
+                                                                </td>
+                                                                <td className="py-2.5 px-3 text-slate-500 text-[11px] whitespace-nowrap">
+                                                                    <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium border border-slate-200">
+                                                                        {categoryName}
+                                                                    </span>
+                                                                </td>
+                                                                <td className="py-2.5 px-3 text-right font-bold font-mono text-rose-700 whitespace-nowrap text-xs">
+                                                                    R$ {exp.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                                </td>
+                                                                <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                                                                    <button
+                                                                        onClick={() => handleDeleteExpense(exp.id)}
+                                                                        className="text-slate-400 hover:text-rose-600 p-1 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer"
+                                                                        title="Excluir Despesa"
+                                                                    >
+                                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                                    </button>
+                                                                </td>
+                                                            </tr>
+                                                        );
+                                                    })
+                                                ) : (
+                                                    <tr>
+                                                        <td colSpan={5} className="py-8 text-center text-slate-400 text-xs">
+                                                            Nenhuma despesa lançada no período.
+                                                        </td>
+                                                    </tr>
+                                                )}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </div>
+            )}
+
+            {/* 3. ABA DE EQUIPE, CONTRATOS & COMISSÕES */}
+            {activeTab === 'team' && (
+                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6 animate-fade-in">
+                    <div className="mb-6 pb-4 border-b border-slate-100 flex items-center justify-between">
+                        <div>
+                            <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
+                                <Users className="w-5 h-5 text-blue-600" />
+                                Gestão Integrada da Equipe & Regimes Contratuais
+                            </h2>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                                Gerencie profissionais, sócios com pró-labore, funcionários CLT, contratos PJ e percentuais por serviço prestado.
+                            </p>
+                        </div>
                     </div>
-                </>
+                    <Professionals currentUnit={selectedUnit} />
+                </div>
             )}
 
             {/* MODAL: AUDITORIA & CONFERÊNCIA DETALHADA DE SESSÕES */}
@@ -1850,11 +2268,13 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                         s.date <= periodEnd &&
                         (selectedUnit === 'ALL' || s.unitId === selectedUnit)
                     )}
-                    advances={advances.filter(a => a.professionalId === auditingProf.id && a.status !== 'cancelled')}
-                    existingPayment={payments.find(p => p.professionalId === auditingProf.id)}
+                    advances={advances.filter(a => a.professionalId === auditingProf.id && a.status === 'pending')}
+                    existingPayment={payments.find(p => p.professionalId === auditingProf.id && p.status !== 'cancelled')}
                     periodStart={periodStart}
                     periodEnd={periodEnd}
                     patients={patients}
+                    planTemplates={planTemplates}
+                    payrollBaseFilter={payrollBaseFilter}
                     units={units}
                     selectedUnit={selectedUnit}
                     onToggleLateCancellation={handleToggleLateCancellation}
@@ -1873,15 +2293,35 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                     onPatientUpdated={(updatedPat) => {
                         setPatients(prev => prev.map(p => p.id === updatedPat.id ? updatedPat : p));
                     }}
+                    onAddAdvance={() => setShowAdvanceModal(true)}
+                    onDeleteAdvance={async (advId) => {
+                        try {
+                            await advancesApi.delete(advId);
+                            toast.success('Vale removido com sucesso!');
+                            await loadData();
+                        } catch (err) {
+                            console.error(err);
+                            toast.error('Erro ao remover vale');
+                        }
+                    }}
+                    onExportReport={(profId) => {
+                        setExportInitialProfId(profId || auditingProf.id);
+                        setShowExportModal(true);
+                    }}
                     onClose={() => {
                         setShowAuditModal(false);
                         setAuditingProf(null);
                     }}
                     onApprove={async (paymentPayload, advanceIdsToDeduct) => {
                         try {
-                            const newPayment = await paymentsApi.create(paymentPayload);
+                            const pendingExisting = payments.find(
+                                p => p.professionalId === auditingProf.id && p.status === 'pending'
+                            );
+                            const savedPayment = pendingExisting
+                                ? await paymentsApi.update(pendingExisting.id, paymentPayload)
+                                : await paymentsApi.create(paymentPayload);
                             if (advanceIdsToDeduct.length > 0) {
-                                await advancesApi.markAsDeducted(advanceIdsToDeduct, newPayment.id);
+                                await advancesApi.markAsDeducted(advanceIdsToDeduct, savedPayment.id);
                             }
 
                             await auditLogsApi.logAction({
@@ -2015,11 +2455,11 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
             {/* MODAL: AJUSTE RÁPIDO DE SALÁRIO FIXO */}
             {editingSalaryProf && (
                 <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4 animate-fade-in">
-                    <div className="bg-white rounded-2xl shadow-xl border border-gray-100 max-w-sm w-full p-5 space-y-4">
+                    <div className="bg-white rounded-2xl shadow-xl border border-gray-100 max-w-sm w-full max-h-[90vh] overflow-y-auto p-5 space-y-4">
                         <div className="flex items-center justify-between pb-2 border-b border-gray-100">
                             <div className="flex items-center gap-2">
                                 <Edit className="w-4 h-4 text-blue-600" />
-                                <h3 className="font-bold text-gray-900 text-sm">Ajustar Salário Fixo</h3>
+                                <h3 className="font-bold text-gray-900 text-sm">Ajustar Remuneração Fixa / Pró-labore</h3>
                             </div>
                             <button
                                 onClick={() => setEditingSalaryProf(null)}
@@ -2034,7 +2474,7 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                         </div>
                         <div>
                             <label className="block text-xs font-bold text-gray-700 mb-1">
-                                Salário Fixo Mensal (R$)
+                                Valor Mensal Fixo / Pró-labore (R$)
                             </label>
                             <div className="relative">
                                 <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-gray-400">R$</span>
@@ -2044,10 +2484,13 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                     value={tempSalaryValue}
                                     onChange={(e) => setTempSalaryValue(e.target.value)}
                                     className="w-full pl-9 pr-3 py-2 text-sm font-bold text-gray-900 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
-                                    placeholder="1800.00"
+                                    placeholder="0.00"
                                     autoFocus
                                 />
                             </div>
+                            <p className="text-[10px] text-gray-400 mt-1">
+                                Salário base CLT, pró-labore de sócio ou retirada fixa mensal.
+                            </p>
                         </div>
                         <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
                             <button
@@ -2110,6 +2553,8 @@ interface SessionAuditModalProps {
     periodStart: string;
     periodEnd: string;
     patients: Patient[];
+    planTemplates: PlanTemplate[];
+    payrollBaseFilter: 'realized' | 'confirmed_realized' | 'all';
     units: any[];
     selectedUnit: string;
     onToggleLateCancellation: (sessionId: string, currentStatus: boolean) => Promise<void>;
@@ -2120,9 +2565,12 @@ interface SessionAuditModalProps {
     onSessionDetailsUpdated?: (updatedSession: Session) => void;
     onPatientCreated?: (newPatient: Patient) => void;
     onPatientUpdated?: (updatedPatient: Patient) => void;
+    onAddAdvance?: () => void;
+    onDeleteAdvance?: (advanceId: string) => void;
+    onExportReport?: (profId?: string) => void;
 }
 
-type PaymentMethodType = 'PIX' | 'Dinheiro' | 'Débito' | 'Crédito' | 'SumUp';
+type PaymentMethodType = 'PIX' | 'Boleto' | 'Dinheiro' | 'Débito' | 'Crédito' | 'SumUp';
 
 interface SessionOverride {
     price?: number;
@@ -2135,43 +2583,15 @@ interface SessionOverride {
 }
 
 const PAYMENT_METHODS: { id: PaymentMethodType; label: string; defaultFee: number }[] = [
-    { id: 'PIX', label: 'PIX (0%)', defaultFee: 0 },
-    { id: 'Dinheiro', label: 'Dinheiro (0%)', defaultFee: 0 },
-    { id: 'Débito', label: 'Débito (1,45%)', defaultFee: 1.45 },
-    { id: 'Crédito', label: 'Crédito (3,51%)', defaultFee: 3.51 },
-    { id: 'SumUp', label: 'SumUp (0%)', defaultFee: 0 },
+    { id: 'PIX', label: 'PIX', defaultFee: 0 },
+    { id: 'Boleto', label: 'Boleto', defaultFee: 0 },
+    { id: 'Dinheiro', label: 'Dinheiro', defaultFee: 0 },
+    { id: 'Débito', label: 'Cartão de Débito', defaultFee: 0 },
+    { id: 'Crédito', label: 'Cartão de Crédito', defaultFee: 0 },
+    { id: 'SumUp', label: 'Maquininha / Outro', defaultFee: 0 },
 ];
 
-const PACKAGE_TEMPLATES = [
-    { id: '10A', name: 'Fisioterapia — Pacote 10 Sessões (10S)', sessions: 10, price: 350 },
-    { id: '8A', name: 'Fisioterapia — Pacote 8 Sessões (8S)', sessions: 8, price: 250 },
-    { id: '4A', name: 'Fisioterapia — Pacote 4 Sessões (4S)', sessions: 4, price: 150 },
-    { id: '2A', name: 'Fisioterapia — Pacote 2 Sessões (2S)', sessions: 2, price: 75 },
-    { id: '1A', name: 'Fisioterapia — Atendimento / Sessão Avulsa (1S)', sessions: 1, price: 35 },
-    { id: '4A+4A', name: 'Fisioterapia — Pacote Duplo (4S + 4S)', sessions: 8, price: 300 },
-    { id: 'PILATES_8', name: 'Pilates — Mensalidade 2x/Semana (8 Sessões)', sessions: 8, price: 240 },
-    { id: 'HIDRO_8', name: 'Hidroterapia / Natação — Pacote 8 Sessões', sessions: 8, price: 250 },
-    { id: 'CUSTOM', name: 'Personalizado', sessions: 10, price: 350 }
-];
-
-const getDefaultCardFeeRate = (method?: string): number => {
-    if (!method) return 0;
-    const lower = method.toLowerCase();
-    if (lower.includes('débito') || lower.includes('debito')) return 1.45;
-    if (lower.includes('crédito') || lower.includes('credito')) return 3.51;
-    return 0;
-};
-
-const COMMON_MODALITIES = [
-    'Fisioterapia',
-    'Pilates',
-    'RPG',
-    'Drenagem Linfática',
-    'Osteopatia',
-    'Hidroterapia',
-    'Acupuntura',
-    'Massoterapia'
-];
+const getDefaultCardFeeRate = (_method?: string): number => 0;
 
 // =========================================================================
 // MODAL: EDIÇÃO COMPLETA DE SESSÃO NA AUDITORIA / CONFERÊNCIA
@@ -2180,6 +2600,7 @@ const COMMON_MODALITIES = [
 interface AuditEditSessionModalProps {
     session: Session;
     patients: Patient[];
+    planTemplates: PlanTemplate[];
     currentUnit: string;
     allUnits: any[];
     onClose: () => void;
@@ -2191,6 +2612,7 @@ interface AuditEditSessionModalProps {
 const AuditEditSessionModal: React.FC<AuditEditSessionModalProps> = ({
     session,
     patients,
+    planTemplates,
     currentUnit,
     allUnits,
     onClose,
@@ -2212,7 +2634,16 @@ const AuditEditSessionModal: React.FC<AuditEditSessionModalProps> = ({
     const [showQuickPatientModal, setShowQuickPatientModal] = useState<boolean>(false);
 
     // 3. Procedimento / Especialidade
-    const [type, setType] = useState<string>(session.type || 'Fisioterapia');
+    const [type, setType] = useState<string>(session.type || '');
+    const [specialtiesList, setSpecialtiesList] = useState<string[]>([]);
+
+    useEffect(() => {
+        specialtiesApi.getAll().then(data => {
+            if (data && data.length > 0) {
+                setSpecialtiesList(data.map(s => s.name));
+            }
+        }).catch(() => {});
+    }, []);
 
     // 4. Pacote / Plano
     const [isPartOfPackage, setIsPartOfPackage] = useState<boolean>(
@@ -2222,15 +2653,15 @@ const AuditEditSessionModal: React.FC<AuditEditSessionModalProps> = ({
     const [loadingPlans, setLoadingPlans] = useState<boolean>(false);
     const [selectedPlanId, setSelectedPlanId] = useState<string>('');
     const [packageSessionNumber, setPackageSessionNumber] = useState<number>(session.packageSessionNumber || 1);
-    const [packageTotalSessions, setPackageTotalSessions] = useState<number>(session.packageTotalSessions || 10);
+    const [packageTotalSessions, setPackageTotalSessions] = useState<number>(session.packageTotalSessions || 0);
 
-    // Mini form para criação de novo pacote do paciente
+    // Mini form para criação de novo pacote do paciente (inicia limpo, alimentado por plan_templates do banco)
     const [showNewPkgForm, setShowNewPkgForm] = useState<boolean>(false);
-    const [newPkgTemplate, setNewPkgTemplate] = useState<string>('10A');
-    const [newPkgName, setNewPkgName] = useState<string>('Fisioterapia — Pacote 10 Sessões (10S)');
-    const [newPkgTotalSessions, setNewPkgTotalSessions] = useState<number>(10);
-    const [newPkgPrice, setNewPkgPrice] = useState<number>(350);
-    const [newPkgPaymentDate, setNewPkgPaymentDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+    const [newPkgTemplate, setNewPkgTemplate] = useState<string>('');
+    const [newPkgName, setNewPkgName] = useState<string>('');
+    const [newPkgTotalSessions, setNewPkgTotalSessions] = useState<number>(0);
+    const [newPkgPrice, setNewPkgPrice] = useState<number>(0);
+    const [newPkgPaymentDate, setNewPkgPaymentDate] = useState<string>(() => getLocalTodayIso());
     const [newPkgPaymentMethod, setNewPkgPaymentMethod] = useState<string>('PIX');
     const [savingNewPkg, setSavingNewPkg] = useState<boolean>(false);
 
@@ -2565,21 +2996,23 @@ const AuditEditSessionModal: React.FC<AuditEditSessionModalProps> = ({
                         </div>
 
                         {/* Chips de procedimentos rápidos */}
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                            {COMMON_MODALITIES.map(mod => (
-                                <button
-                                    key={mod}
-                                    type="button"
-                                    onClick={() => setType(mod)}
-                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${type.toLowerCase() === mod.toLowerCase()
-                                        ? 'bg-purple-600 text-white shadow-xs'
-                                        : 'bg-white text-gray-700 border border-gray-200 hover:border-purple-300 hover:bg-purple-50'
-                                        }`}
-                                >
-                                    {mod}
-                                </button>
-                            ))}
-                        </div>
+                        {specialtiesList.length > 0 && (
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                                {specialtiesList.map(mod => (
+                                    <button
+                                        key={mod}
+                                        type="button"
+                                        onClick={() => setType(mod)}
+                                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${type.toLowerCase() === mod.toLowerCase()
+                                            ? 'bg-purple-600 text-white shadow-xs'
+                                            : 'bg-white text-gray-700 border border-gray-200 hover:border-purple-300 hover:bg-purple-50'
+                                            }`}
+                                    >
+                                        {mod}
+                                    </button>
+                                ))}
+                            </div>
+                        )}
 
                         <div>
                             <label className="block text-[11px] font-bold text-gray-600 mb-1">
@@ -2663,7 +3096,7 @@ const AuditEditSessionModal: React.FC<AuditEditSessionModalProps> = ({
                                 )}
 
                                 {/* Contagem da Sessão no Pacote */}
-                                <div className="grid grid-cols-2 gap-3 p-3 bg-white rounded-xl border border-gray-200">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 bg-white rounded-xl border border-gray-200">
                                     <div>
                                         <label className="block text-[10px] font-bold text-gray-600 mb-1">
                                             Número desta Sessão
@@ -2718,27 +3151,20 @@ const AuditEditSessionModal: React.FC<AuditEditSessionModalProps> = ({
 
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                                             <div className="sm:col-span-2">
-                                                <label className="block text-[10px] font-bold text-gray-700 mb-0.5">Modelo Pré-definido</label>
-                                                <select
+                                                <label className="block text-[10px] font-bold text-gray-700 mb-0.5">Modelo Cadastrado</label>
+                                                <PlanTemplateCombobox
+                                                    templates={planTemplates}
                                                     value={newPkgTemplate}
-                                                    onChange={e => {
-                                                        const tmplId = e.target.value;
+                                                    placeholder="Buscar modelo por nome ou valor (ex.: 190)..."
+                                                    onSelect={(tmplId, tmpl) => {
                                                         setNewPkgTemplate(tmplId);
-                                                        const tmpl = PACKAGE_TEMPLATES.find(t => t.id === tmplId);
                                                         if (tmpl) {
                                                             setNewPkgName(tmpl.name);
-                                                            setNewPkgTotalSessions(tmpl.sessions);
-                                                            setNewPkgPrice(tmpl.price);
+                                                            setNewPkgTotalSessions(tmpl.sessions || 0);
+                                                            setNewPkgPrice(tmpl.price || 0);
                                                         }
                                                     }}
-                                                    className="w-full px-2.5 py-1.5 border border-purple-200 bg-white rounded-lg text-xs font-bold text-gray-900"
-                                                >
-                                                    {PACKAGE_TEMPLATES.map(t => (
-                                                        <option key={t.id} value={t.id}>
-                                                            {t.name} ({t.sessions} sessões — R$ {t.price})
-                                                        </option>
-                                                    ))}
-                                                </select>
+                                                />
                                             </div>
                                             <div className="sm:col-span-2">
                                                 <label className="block text-[10px] font-bold text-gray-700 mb-0.5">Nome do Pacote</label>
@@ -2757,7 +3183,7 @@ const AuditEditSessionModal: React.FC<AuditEditSessionModalProps> = ({
                                                     min="1"
                                                     required
                                                     value={newPkgTotalSessions}
-                                                    onChange={e => setNewPkgTotalSessions(parseInt(e.target.value) || 10)}
+                                                    onChange={e => setNewPkgTotalSessions(Math.max(0, parseInt(e.target.value) || 0))}
                                                     className="w-full px-2.5 py-1.5 border border-purple-200 bg-white rounded-lg text-xs font-bold text-gray-900"
                                                 />
                                             </div>
@@ -2874,6 +3300,8 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
     periodStart,
     periodEnd,
     patients,
+    planTemplates,
+    payrollBaseFilter,
     units,
     selectedUnit,
     onToggleLateCancellation,
@@ -2883,59 +3311,234 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
     onSessionTransferred,
     onSessionDetailsUpdated,
     onPatientCreated,
-    onPatientUpdated
+    onPatientUpdated,
+    onAddAdvance,
+    onDeleteAdvance,
+    onExportReport
 }) => {
     const isSecretary = isSecretaryProf(professional);
-    const [secretaryBaseSalary, setSecretaryBaseSalary] = useState<number>(() => professional.baseSalary || 1800);
+    const isSocio = professional.contractType === 'socio';
+    const [secretaryBaseSalary, setSecretaryBaseSalary] = useState<number>(() => professional.baseSalary || 0);
 
     const clinicalProfessionals = useMemo(() => {
         return professionals.filter(p => !isSecretaryProf(p));
     }, [professionals]);
 
-    // Sub-aba ativa na conferência: Sócio inicia por padrão em 'packages', demais em 'sessions'
-    const [activeAuditTab, setActiveAuditTab] = useState<'packages' | 'sessions'>(() =>
-        professional.contractType === 'socio' ? 'packages' : 'sessions'
+    // Sub-aba ativa na conferência: Sócio inicia por padrão em 'packages', demais na 'clients' (Visão Planilha)
+    const [activeAuditTab, setActiveAuditTab] = useState<'clients' | 'packages' | 'sessions'>(() =>
+        isSocio ? 'packages' : 'clients'
     );
 
     // =========================================================================
-    // ESTADO: PACOTES PAGOS NO PERÍODO (Opção A com B)
+    // ESTADO: PACOTES PAGOS NO PERÍODO (Filtrados por Profissional + Sem Particular/Avulso R$ 0)
     // =========================================================================
     const [packages, setPackages] = useState<PaymentAuditPackage[]>([]);
+    const [unassignedPackages, setUnassignedPackages] = useState<PaymentAuditPackage[]>([]);
+    const [showUnassignedPackages, setShowUnassignedPackages] = useState<boolean>(false);
     const [loadingPackages, setLoadingPackages] = useState<boolean>(true);
     const [selectedPackageIds, setSelectedPackageIds] = useState<string[]>([]);
     const [packageSearch, setPackageSearch] = useState<string>('');
+    const [bulkCommissionRate, setBulkCommissionRate] = useState<string>('');
 
-    // Modal de Novo Pacote Pago
+    // Modal de Novo Pacote Pago (inicia limpo, alimentado por plan_templates do banco)
     const [showAddPackageModal, setShowAddPackageModal] = useState<boolean>(false);
     const [newPkgPatientId, setNewPkgPatientId] = useState<string>('');
-    const [newPkgTemplate, setNewPkgTemplate] = useState<string>('10A');
-    const [newPkgName, setNewPkgName] = useState<string>('Fisioterapia — Pacote 10 Sessões (10S)');
-    const [newPkgSessions, setNewPkgSessions] = useState<number>(10);
-    const [newPkgPrice, setNewPkgPrice] = useState<number>(350);
-    const [newPkgDate, setNewPkgDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+    const [newPkgTemplate, setNewPkgTemplate] = useState<string>('');
+    const [newPkgName, setNewPkgName] = useState<string>('');
+    const [newPkgSessions, setNewPkgSessions] = useState<number>(0);
+    const [newPkgPrice, setNewPkgPrice] = useState<number>(0);
+    const [newPkgDate, setNewPkgDate] = useState<string>(() => getLocalTodayIso());
     const [newPkgMethod, setNewPkgMethod] = useState<PaymentMethodType>('PIX');
     const [newPkgCardFeeRate, setNewPkgCardFeeRate] = useState<number>(0);
     const [savingNewPkg, setSavingNewPkg] = useState<boolean>(false);
 
-    // Carregamento de pacotes do período
+    // Modal de Edição de Pacote do Paciente (sincroniza patient_plans + financeiro do paciente + caixa)
+    const [editPatientPlanModal, setEditPatientPlanModal] = useState<{
+        patientId: string;
+        patientName: string;
+        patientUnitId?: string;
+        planId: string | null;
+        name: string;
+        totalSessions: number;
+        remainingSessions: number;
+        price: number;
+        paymentMethod: string;
+        paymentStatus: 'paid' | 'pending';
+        paymentDate: string;
+        expiresAt: string;
+        professionalId: string;
+        saving: boolean;
+    } | null>(null);
+
+    const handleOpenEditPatientPlan = async (patientId: string, specificPlanId?: string) => {
+        const pat = patients.find(p => p.id === patientId);
+        const patName = pat?.name || 'Paciente';
+        try {
+            const list = await patientPlansApi.getByPatientId(patientId);
+            const target = specificPlanId
+                ? list.find((p: any) => p.id === specificPlanId)
+                : (list.find((p: any) => !isDummyParticularPlan(p)) || list[0]);
+
+            if (target) {
+                setEditPatientPlanModal({
+                    patientId,
+                    patientName: patName,
+                    patientUnitId: pat?.unitId,
+                    planId: target.id,
+                    name: target.name || '',
+                    totalSessions: Number(target.total_sessions || 0),
+                    remainingSessions: Number(target.remaining_sessions ?? 0),
+                    price: Number(target.total_paid || 0),
+                    paymentMethod: (target.payment_method || 'pix').toLowerCase(),
+                    paymentStatus: target.payment_status === 'pending' ? 'pending' : 'paid',
+                    paymentDate: target.payment_date ? normalizeDateIso(target.payment_date) : getLocalTodayIso(),
+                    expiresAt: target.expires_at ? normalizeDateIso(target.expires_at) : '',
+                    professionalId: target.professional_id || professional.id,
+                    saving: false
+                });
+            } else {
+                setEditPatientPlanModal({
+                    patientId,
+                    patientName: patName,
+                    patientUnitId: pat?.unitId,
+                    planId: null,
+                    name: '',
+                    totalSessions: 8,
+                    remainingSessions: 8,
+                    price: 0,
+                    paymentMethod: 'pix',
+                    paymentStatus: 'paid',
+                    paymentDate: getLocalTodayIso(),
+                    expiresAt: '',
+                    professionalId: professional.id,
+                    saving: false
+                });
+            }
+        } catch (err) {
+            console.error('Erro ao carregar pacote do paciente:', err);
+            toast.error('Erro ao carregar dados do pacote do paciente.');
+        }
+    };
+
+    const handleSaveEditedPatientPlan = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!editPatientPlanModal) return;
+        if (!editPatientPlanModal.name.trim()) {
+            toast.error('Informe o nome do pacote / modalidade.');
+            return;
+        }
+        if (editPatientPlanModal.totalSessions < 1) {
+            toast.error('O pacote deve ter pelo menos 1 sessão.');
+            return;
+        }
+
+        setEditPatientPlanModal(prev => prev ? { ...prev, saving: true } : null);
+        try {
+            const modal = editPatientPlanModal;
+            const payDate = modal.paymentStatus === 'paid' ? (modal.paymentDate || getLocalTodayIso()) : '';
+            const safeRemaining = Math.max(0, Math.min(modal.totalSessions, modal.remainingSessions));
+
+            let savedRow: any;
+            if (modal.planId) {
+                savedRow = await patientPlansApi.update(modal.planId, {
+                    name: modal.name.trim(),
+                    totalSessions: modal.totalSessions,
+                    remainingSessions: safeRemaining,
+                    price: Number(modal.price || 0),
+                    paymentMethod: modal.paymentMethod,
+                    paymentStatus: modal.paymentStatus,
+                    paymentDate: payDate || undefined,
+                    expiresAt: modal.expiresAt || undefined,
+                    professionalId: modal.professionalId || null
+                });
+            } else {
+                savedRow = await patientPlansApi.create({
+                    patientId: modal.patientId,
+                    name: modal.name.trim(),
+                    totalSessions: modal.totalSessions,
+                    remainingSessions: safeRemaining,
+                    price: Number(modal.price || 0),
+                    paymentMethod: modal.paymentMethod,
+                    paymentStatus: modal.paymentStatus,
+                    paymentDate: payDate || null,
+                    expiresAt: modal.expiresAt || null,
+                    professionalId: modal.professionalId || null
+                });
+            }
+
+            // Sincronizar automaticamente com o Fluxo de Caixa (revenues)
+            const profObj = professionals.find(p => p.id === modal.professionalId);
+            await revenuesApi.syncPlanRevenue({
+                planId: savedRow.id,
+                patientId: modal.patientId,
+                unitId: modal.patientUnitId || (selectedUnit !== 'ALL' ? selectedUnit : undefined),
+                professionalId: modal.professionalId || null,
+                amount: Number(modal.price || 0),
+                date: payDate || getLocalTodayIso(),
+                description: `Pacote: ${modal.name.trim()} - Paciente: ${modal.patientName}${profObj ? ` (Prof. ${profObj.name})` : ''}`,
+                paymentMethod: modal.paymentMethod,
+                isPaid: modal.paymentStatus === 'paid'
+            });
+
+            // Atualizar lista de pacotes da aba 1 se o pacote estiver presente
+            setPackages(prev => prev.map(pkg => pkg.packageId === savedRow.id ? {
+                ...pkg,
+                packageName: savedRow.name,
+                totalSessions: Number(savedRow.total_sessions || 0),
+                price: Number(savedRow.total_paid || 0),
+                netAmountAfterCard: Math.round(Number(savedRow.total_paid || 0) * (1 - (pkg.cardFeeRate || 0) / 100) * 100) / 100,
+                paymentDate: savedRow.payment_date ? normalizeDateIso(savedRow.payment_date) : pkg.paymentDate
+            } : pkg));
+
+            // Atualizar o paciente em memória (recalcula imediatamente Planilha + Ficha do Paciente)
+            const existingPat = patients.find(p => p.id === modal.patientId);
+            if (existingPat && onPatientUpdated) {
+                onPatientUpdated({
+                    ...existingPat,
+                    plan: {
+                        ...(existingPat.plan || {}),
+                        id: savedRow.id,
+                        name: savedRow.name,
+                        totalSessions: Number(savedRow.total_sessions || 0),
+                        remainingSessions: Number(savedRow.remaining_sessions ?? 0),
+                        totalPaid: Number(savedRow.total_paid || 0),
+                        paymentStatus: savedRow.payment_status,
+                        paymentMethod: savedRow.payment_method,
+                        paymentDate: savedRow.payment_date,
+                        expiresAt: savedRow.expires_at,
+                        professionalId: savedRow.professional_id
+                    } as any
+                });
+            }
+
+            toast.success('Pacote atualizado! Alteração sincronizada com a ficha do paciente e o caixa.');
+            setEditPatientPlanModal(null);
+        } catch (err: any) {
+            console.error('Erro ao salvar pacote no financeiro:', err);
+            toast.error(err?.message ? `Falha ao salvar pacote: ${err.message}` : 'Erro ao salvar pacote.');
+            setEditPatientPlanModal(prev => prev ? { ...prev, saving: false } : null);
+        }
+    };
+
+    // Pacientes com atendimento ativo deste profissional no período (para associar pacotes antigos sem professional_id)
+    const profActivePatientIds = useMemo(() => {
+        const ids = new Set<string>();
+        sessions.forEach(s => {
+            if (s.status !== 'Cancelada' && s.patientId) {
+                ids.add(s.patientId);
+            }
+        });
+        return ids;
+    }, [sessions]);
+
+    // Carregamento de pacotes pagos reais vinculados ao profissional
     useEffect(() => {
         let isMounted = true;
         const fetchPackages = async () => {
             setLoadingPackages(true);
             try {
                 const data = await patientPlansApi.getAll();
-                const filtered = (data || []).filter((p: any) => {
-                    const payDate = p.payment_date || p.created_at?.split('T')[0] || '';
-                    if (!payDate) return false;
-                    const inPeriod = payDate >= periodStart && payDate <= periodEnd;
-                    if (!inPeriod) return false;
-                    if (selectedUnit !== 'ALL' && p.patients?.unit_id && p.patients.unit_id !== selectedUnit) {
-                        return false;
-                    }
-                    return true;
-                });
-
-                const mapped: PaymentAuditPackage[] = filtered.map((p: any) => {
+                const mapRow = (p: any, linkSource: 'direct' | 'agenda' | 'unassigned'): PaymentAuditPackage => {
                     const price = Number(p.total_paid || 0);
                     const method = (p.payment_method as PaymentMethodType) || 'PIX';
                     const feeRate = getDefaultCardFeeRate(method);
@@ -2947,19 +3550,47 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                         patientName: p.patients?.name || 'Paciente',
                         packageName: p.name || 'Pacote de Sessões',
                         totalSessions: Number(p.total_sessions || 0),
-                        paymentDate: p.payment_date || p.created_at?.split('T')[0] || periodStart,
+                        paymentDate: normalizeDateIso(p.payment_date),
                         price,
                         paymentMethod: method,
                         cardFeeRate: feeRate,
                         cardFeeAmount: feeAmount,
                         netAmountAfterCard: net,
-                        verified: true
+                        verified: linkSource !== 'unassigned',
+                        professionalId: p.professional_id || null,
+                        linkSource
                     };
+                };
+
+                const ownList: PaymentAuditPackage[] = [];
+                const unassignedList: PaymentAuditPackage[] = [];
+
+                (data || []).forEach((p: any) => {
+                    // Exigir pagamento real (pago, valor > 0, data válida dentro do período, sem 'Particular / Avulso' vazio)
+                    if (p.payment_status !== 'paid') return;
+                    if (Number(p.total_paid || 0) <= 0) return;
+                    if (isDummyParticularPlan(p)) return;
+
+                    const payDate = normalizeDateIso(p.payment_date);
+                    if (!payDate || payDate < periodStart || payDate > periodEnd) return;
+
+                    if (selectedUnit !== 'ALL' && p.patients?.unit_id && p.patients.unit_id !== selectedUnit) {
+                        return;
+                    }
+
+                    if (p.professional_id === professional.id) {
+                        ownList.push(mapRow(p, 'direct'));
+                    } else if (!p.professional_id && p.patient_id && profActivePatientIds.has(p.patient_id)) {
+                        ownList.push(mapRow(p, 'agenda'));
+                    } else if (!p.professional_id) {
+                        unassignedList.push(mapRow(p, 'unassigned'));
+                    }
                 });
 
                 if (isMounted) {
-                    setPackages(mapped);
-                    setSelectedPackageIds(mapped.map(m => m.packageId));
+                    setPackages(ownList);
+                    setUnassignedPackages(unassignedList);
+                    setSelectedPackageIds(ownList.map(m => m.packageId));
                 }
             } catch (err) {
                 console.error('Erro ao carregar pacotes para fechamento:', err);
@@ -2970,7 +3601,21 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
 
         fetchPackages();
         return () => { isMounted = false; };
-    }, [periodStart, periodEnd, selectedUnit]);
+    }, [periodStart, periodEnd, selectedUnit, professional.id, profActivePatientIds]);
+
+    const handleAssignPackageToProf = async (pkg: PaymentAuditPackage) => {
+        try {
+            await patientPlansApi.update(pkg.packageId, { professionalId: professional.id });
+            const linked: PaymentAuditPackage = { ...pkg, professionalId: professional.id, linkSource: 'direct', verified: true };
+            setUnassignedPackages(prev => prev.filter(p => p.packageId !== pkg.packageId));
+            setPackages(prev => [linked, ...prev]);
+            setSelectedPackageIds(prev => Array.from(new Set([...prev, pkg.packageId])));
+            toast.success(`Pacote de ${pkg.patientName} vinculado a ${professional.name}!`);
+        } catch (err) {
+            console.error('Erro ao vincular pacote ao profissional:', err);
+            toast.error('Erro ao vincular pacote');
+        }
+    };
 
     // Atualização inline de campos do pacote
     const updatePackageField = (packageId: string, patch: Partial<PaymentAuditPackage>) => {
@@ -2978,7 +3623,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             if (pkg.packageId !== packageId) return pkg;
             const updated = { ...pkg, ...patch };
             const method = patch.paymentMethod !== undefined ? patch.paymentMethod : updated.paymentMethod;
-            const feeRate = patch.cardFeeRate !== undefined ? patch.cardFeeRate : getDefaultCardFeeRate(method);
+            const feeRate = patch.cardFeeRate !== undefined ? patch.cardFeeRate : updated.cardFeeRate;
             const price = patch.price !== undefined ? Math.max(0, patch.price) : updated.price;
             const feeAmount = (price * feeRate) / 100;
             return {
@@ -2992,11 +3637,15 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
         }));
     };
 
-    // Salvar novo pacote cadastrado no modal
+    // Salvar novo pacote cadastrado no modal (vincula profissional + sincroniza receita no caixa)
     const handleSaveNewPackage = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!newPkgPatientId) {
             toast.error('Selecione um paciente');
+            return;
+        }
+        if (!newPkgName.trim() || newPkgSessions <= 0) {
+            toast.error('Informe o nome e a quantidade de sessões do pacote');
             return;
         }
         setSavingNewPkg(true);
@@ -3004,14 +3653,36 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             const pat = patients.find(p => p.id === newPkgPatientId);
             const created = await patientPlansApi.create({
                 patientId: newPkgPatientId,
-                name: newPkgName,
+                name: newPkgName.trim(),
                 totalSessions: newPkgSessions,
                 price: newPkgPrice,
                 paymentDate: newPkgDate,
-                paymentMethod: newPkgMethod
+                paymentMethod: newPkgMethod,
+                paymentStatus: 'paid',
+                professionalId: professional.id
             });
 
-            const feeRate = newPkgCardFeeRate > 0 ? newPkgCardFeeRate : getDefaultCardFeeRate(newPkgMethod);
+            // Sincronizar receita no caixa da clínica
+            try {
+                const unitToSync = pat?.unitId || (selectedUnit !== 'ALL' ? selectedUnit : (units[0]?.id || ''));
+                if (unitToSync && newPkgPrice > 0) {
+                    await revenuesApi.syncPlanRevenue({
+                        planId: created.id,
+                        patientId: newPkgPatientId,
+                        unitId: unitToSync,
+                        professionalId: professional.id,
+                        amount: newPkgPrice,
+                        date: newPkgDate,
+                        description: `Pacote: ${newPkgName.trim()} - Paciente: ${pat?.name || 'Paciente'}`,
+                        paymentMethod: newPkgMethod,
+                        isPaid: true
+                    });
+                }
+            } catch (revErr) {
+                console.warn('Aviso ao sincronizar receita do pacote:', revErr);
+            }
+
+            const feeRate = Math.max(0, Number(newPkgCardFeeRate || 0));
             const feeAmount = (newPkgPrice * feeRate) / 100;
             const net = Math.max(0, newPkgPrice - feeAmount);
 
@@ -3019,7 +3690,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                 packageId: created.id,
                 patientId: newPkgPatientId,
                 patientName: pat?.name || 'Paciente',
-                packageName: newPkgName,
+                packageName: newPkgName.trim(),
                 totalSessions: newPkgSessions,
                 paymentDate: newPkgDate,
                 price: newPkgPrice,
@@ -3027,13 +3698,21 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                 cardFeeRate: feeRate,
                 cardFeeAmount: feeAmount,
                 netAmountAfterCard: net,
-                verified: true
+                verified: true,
+                professionalId: professional.id,
+                linkSource: 'direct'
             };
 
             setPackages(prev => [newPkgItem, ...prev]);
             setSelectedPackageIds(prev => [...prev, created.id]);
+            setNewPkgPatientId('');
+            setNewPkgTemplate('');
+            setNewPkgName('');
+            setNewPkgSessions(0);
+            setNewPkgPrice(0);
+            setNewPkgCardFeeRate(0);
             setShowAddPackageModal(false);
-            toast.success(`Pacote de ${pat?.name || 'Paciente'} lançado e incluído na conferência!`);
+            toast.success(`Pacote de ${pat?.name || 'Paciente'} lançado, vinculado a ${professional.name} e sincronizado no caixa!`);
         } catch (err) {
             console.error('Erro ao criar pacote:', err);
             toast.error('Erro ao cadastrar pacote');
@@ -3071,7 +3750,12 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
     }, [sessions, transferredSessionIds, sessionEdits]);
 
     const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>(() =>
-        sessions.filter(s => s.status === 'Realizada' || s.isLateCancellation === true).map(s => s.id)
+        sessions.filter(s => {
+            if (s.isLateCancellation === true) return true;
+            if (payrollBaseFilter === 'realized') return s.status === 'Realizada';
+            if (payrollBaseFilter === 'confirmed_realized') return s.status === 'Realizada' || s.status === 'Confirmada';
+            return s.status === 'Realizada' || s.status === 'Confirmada' || s.status === 'Agendada';
+        }).map(s => s.id)
     );
 
     const [chargeClinicFee, setChargeClinicFee] = useState<boolean>(() => {
@@ -3108,15 +3792,19 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
         return activeSessionsList;
     }, [activeSessionsList, statusFilter]);
 
+    const visiblePackagesList = useMemo(() => {
+        return showUnassignedPackages ? [...packages, ...unassignedPackages] : packages;
+    }, [packages, unassignedPackages, showUnassignedPackages]);
+
     const displayedPackages = useMemo(() => {
-        if (!packageSearch.trim()) return packages;
+        if (!packageSearch.trim()) return visiblePackagesList;
         const q = packageSearch.toLowerCase();
-        return packages.filter(p =>
+        return visiblePackagesList.filter(p =>
             p.patientName.toLowerCase().includes(q) ||
             p.packageName.toLowerCase().includes(q) ||
             p.paymentMethod.toLowerCase().includes(q)
         );
-    }, [packages, packageSearch]);
+    }, [visiblePackagesList, packageSearch]);
 
     const updateSessionField = (sessionId: string, patch: Partial<SessionOverride>) => {
         setSessionOverrides(prev => ({
@@ -3258,29 +3946,35 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
         return map;
     }, [packages, selectedPackageIds]);
 
-    // Helper de cálculo por sessão (com identificação de pacote e cobertura de 50%)
+    // Helper unificado de cálculo por sessão (zero hardcodes: usa professional_services + resolveSessionPriceShared)
     const getSessionDetails = (session: Session) => {
         const override = sessionOverrides[session.id] || {};
+        const pat = patients.find(p => p.id === session.patientId);
         const packageOfPatient = activePatientPackageMap.get(session.patientId);
-        const isCoveredByPackage = override.isCoveredByPackage !== undefined
-            ? override.isCoveredByPackage
-            : Boolean(packageOfPatient);
 
-        // Cobertura por outro colega (ex: Gilmar cobriu atendimento de Pedro/Francine)
+        // Apenas SÓCIOS fecham por caixa de pacotes pagos (zerando sessão coberta para não contar em dobro).
+        // Para PJ/CLT, a sessão mantém seu preço unitário real para cálculo de comissão por atendimento.
+        const isCoveredByPackage = isSocio
+            ? (override.isCoveredByPackage !== undefined ? override.isCoveredByPackage : Boolean(packageOfPatient))
+            : false;
+
+        // Cobertura por outro colega
         const coveredByProfId = override.coveredByProfId;
         const isCoveredByOtherProf = Boolean(coveredByProfId && coveredByProfId !== professional.id);
         const coveringProf = isCoveredByOtherProf ? clinicalProfessionals.find(p => p.id === coveredByProfId) : null;
 
-        // Preço unitário de referência
-        const unitPackagePrice = packageOfPatient && packageOfPatient.totalSessions > 0
-            ? (packageOfPatient.price / packageOfPatient.totalSessions)
-            : 35;
+        // Preço unitário real (sem fallback 100 / 85 / 35)
+        const unitPackagePrice = packageOfPatient && packageOfPatient.totalSessions > 0 && packageOfPatient.price > 0
+            ? Math.round((packageOfPatient.price / packageOfPatient.totalSessions) * 100) / 100
+            : resolveSessionPriceShared({ session, prof: professional, patient: pat, planTemplates });
 
         const basePrice = override.price !== undefined
             ? Math.max(0, override.price)
-            : Number(session.price && session.price > 0 ? session.price : (isCoveredByPackage ? unitPackagePrice : (professional.hourlyRate || 100)));
+            : (isCoveredByPackage && unitPackagePrice > 0
+                ? unitPackagePrice
+                : resolveSessionPriceShared({ session, prof: professional, patient: pat, planTemplates }));
 
-        // Se o paciente pagou o pacote no mês e foi atendido pelo titular, o valor contábil adicional é R$ 0,00 (pois os R$ 350 já entraram no pacote!)
+        // Para Sócio, se o paciente pagou pacote no mês e foi atendido pelo titular, valor adicional da sessão é R$ 0,00
         const price = (isCoveredByPackage && !isCoveredByOtherProf) ? 0 : basePrice;
 
         const paymentMethod: PaymentMethodType = override.paymentMethod || 'PIX';
@@ -3288,36 +3982,33 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             ? Math.max(0, override.cardFeeRate)
             : getDefaultCardFeeRate(paymentMethod);
 
-        const cardFeeAmount = (price * cardFeeRate) / 100;
-        const netAmountAfterCard = Math.max(0, price - cardFeeAmount);
+        const cardFeeAmount = Math.round(((price * cardFeeRate) / 100) * 100) / 100;
+        const netAmountAfterCard = Math.max(0, Math.round((price - cardFeeAmount) * 100) / 100);
 
-        // Dedução de cobertura (50% do valor do atendimento deduzido do titular para repasse ao substituto)
+        // Dedução de cobertura (50% do valor unitário real do atendimento)
         let coverageDeduction = 0;
         let coverageCredit = 0;
         if (isCoveredByOtherProf) {
-            coverageDeduction = Math.round((unitPackagePrice * 0.5) * 100) / 100;
+            const refUnit = unitPackagePrice > 0 ? unitPackagePrice : basePrice;
+            coverageDeduction = Math.round((refUnit * 0.5) * 100) / 100;
             coverageCredit = coverageDeduction;
         }
 
-        // Comissão
-        let commissionEarned = 0;
-        let clinicRetained = 0;
-        let clinicPercentage = 0;
-
-        if (!chargeClinicFee || professional.contractType === 'socio') {
-            commissionEarned = netAmountAfterCard;
-            clinicRetained = 0;
-            clinicPercentage = 0;
-        } else {
-            const commVal = override.commissionValue !== undefined ? override.commissionValue : 50;
-            commissionEarned = (netAmountAfterCard * commVal) / 100;
-            clinicRetained = Math.max(0, netAmountAfterCard - commissionEarned);
-            clinicPercentage = Math.max(0, 100 - commVal);
-        }
+        const commCalc = calculateSessionCommissionShared({
+            session,
+            prof: professional,
+            patient: pat,
+            planTemplates,
+            overridePrice: netAmountAfterCard,
+            overrideCommissionType: override.commissionType,
+            overrideCommissionValue: override.commissionValue,
+            chargeClinicFee
+        });
 
         return {
             price,
             basePrice,
+            missingPrice: basePrice <= 0 && !isCoveredByPackage,
             isCoveredByPackage,
             packageOfPatient,
             isCoveredByOtherProf,
@@ -3328,9 +4019,13 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             cardFeeRate,
             cardFeeAmount,
             netAmountAfterCard,
-            commissionEarned,
-            clinicRetained,
-            clinicPercentage
+            commissionType: commCalc.commissionType,
+            commissionValue: commCalc.commissionValue,
+            missingCommissionRule: commCalc.missingCommissionRule,
+            commissionEarned: commCalc.commissionEarned,
+            clinicFee: commCalc.clinicFee,
+            clinicRetained: commCalc.clinicRetained,
+            clinicPercentage: commCalc.clinicPercentage
         };
     };
 
@@ -3372,9 +4067,11 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
         let totalSessionsCardFees = 0;
         let totalSessionsNetAfterCard = 0;
         let totalCommissions = 0;
+        let totalClinicFees = 0;
         let totalClinicRetained = 0;
         let totalCoverageDeductions = 0;
         let totalLateCancellations = 0;
+        let hasMissingCommissionRules = false;
 
         const sessionAuditSnapshot: PaymentAuditSession[] = [];
 
@@ -3388,8 +4085,10 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                 totalSessionsCardFees += det.cardFeeAmount;
                 totalSessionsNetAfterCard += det.netAmountAfterCard;
                 totalCommissions += det.commissionEarned;
+                totalClinicFees += det.clinicFee;
                 totalClinicRetained += det.clinicRetained;
                 totalCoverageDeductions += det.coverageDeduction;
+                if (det.missingCommissionRule) hasMissingCommissionRules = true;
                 if (s.isLateCancellation) totalLateCancellations++;
             }
 
@@ -3398,15 +4097,15 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                 patientName: pat?.name || 'Paciente',
                 date: s.date,
                 time: s.time,
-                service: s.type || 'Fisioterapia',
+                service: s.type || 'Sem procedimento',
                 price: det.price,
                 paymentMethod: det.paymentMethod,
                 cardFeeRate: det.cardFeeRate,
                 cardFeeAmount: det.cardFeeAmount,
                 netAmountAfterCard: det.netAmountAfterCard,
                 chargeClinicFee: chargeClinicFee,
-                commissionType: 'percentage',
-                commissionValue: 50,
+                commissionType: det.commissionType,
+                commissionValue: det.commissionValue,
                 commissionEarned: det.commissionEarned,
                 clinicRetained: det.clinicRetained,
                 clinicPercentage: det.clinicPercentage,
@@ -3423,22 +4122,22 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             });
         });
 
-        const baseSalary = (professional.contractType === 'clt' || professional.contractType === 'socio')
+        const baseSalary = (professional.contractType === 'clt' || professional.contractType === 'socio' || (professional.baseSalary && professional.baseSalary > 0))
             ? (professional.baseSalary || 0)
             : 0;
 
         const totalAdvancesDeducted = advances
-            .filter(a => selectedAdvanceIds.includes(a.id))
+            .filter(a => a.status === 'pending' && selectedAdvanceIds.includes(a.id))
             .reduce((sum, a) => sum + a.amount, 0);
 
-        // Se for Sócio (Pedro):
-        // Líquido dos Pacotes Pagos + Receita Avulsa - Dedução de Coberturas de Colegas - Vales Deduzidos
-        const isSocio = professional.contractType === 'socio';
+        // Regra de fechamento:
+        // - Sócio: Pró-labore + Líquido Pacotes Pagos + Receita Avulsa - Coberturas - Vales
+        // - PJ / CLT / Parceria: Salário Fixo + Comissões das Sessões Auditadas - Taxa Clínica - Coberturas - Vales
         let netTotal = 0;
         if (isSocio) {
-            netTotal = Math.max(0, (totalPackagesNet + totalCommissions) - totalCoverageDeductions - totalAdvancesDeducted);
+            netTotal = Math.max(0, (baseSalary + totalPackagesNet + totalCommissions) - totalCoverageDeductions - totalAdvancesDeducted);
         } else {
-            netTotal = Math.max(0, (baseSalary + totalCommissions + totalPackagesNet) - totalCoverageDeductions - totalAdvancesDeducted);
+            netTotal = Math.max(0, (baseSalary + totalCommissions) - totalClinicFees - totalCoverageDeductions - totalAdvancesDeducted);
         }
 
         const avgProfPercentage = totalSessionsNetAfterCard > 0 ? (totalCommissions / totalSessionsNetAfterCard) * 100 : 0;
@@ -3453,8 +4152,10 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             totalSessionsCardFees,
             totalSessionsNetAfterCard,
             totalCommissions,
+            totalClinicFees,
             totalClinicRetained,
             totalCoverageDeductions,
+            hasMissingCommissionRules,
             avgProfPercentage,
             avgClinicPercentage,
             totalLateCancellations,
@@ -3463,7 +4164,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             netTotal,
             sessionAuditSnapshot
         };
-    }, [packages, selectedPackageIds, activeSessionsList, selectedSessionIds, selectedAdvanceIds, professional, advances, patients, sessionOverrides, chargeClinicFee, activePatientPackageMap]);
+    }, [packages, selectedPackageIds, activeSessionsList, selectedSessionIds, selectedAdvanceIds, professional, advances, patients, planTemplates, sessionOverrides, chargeClinicFee, activePatientPackageMap, isSocio]);
 
     const secretaryAdvancesDeducted = advances
         .filter(a => selectedAdvanceIds.includes(a.id))
@@ -3527,6 +4228,48 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             };
 
             await onApprove(payload, selectedAdvanceIds);
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    // Salva exatamente os números revisados na aba Planilha (FinancialClientGrouping)
+    const handleApproveFromPlanilha = async (summary: {
+        totalSessions: number;
+        grossProduction: number;
+        commissionAmount: number;
+        clinicRetained?: number;
+        baseSalary: number;
+        advancesDeducted: number;
+        advanceIds?: string[];
+        netAmount: number;
+    }) => {
+        setSubmitting(true);
+        try {
+            const payload = {
+                professionalId: professional.id,
+                unitId: selectedUnit === 'ALL' ? undefined : selectedUnit,
+                periodStart,
+                periodEnd,
+                totalSessions: summary.totalSessions,
+                amountPerSession: summary.totalSessions > 0 ? (summary.commissionAmount / summary.totalSessions) : 0,
+                totalAmount: summary.netAmount,
+                baseSalary: summary.baseSalary,
+                commissionAmount: summary.commissionAmount,
+                totalCardFees: 0,
+                chargeClinicFee,
+                advancesDeducted: summary.advancesDeducted,
+                clinicFeeDeducted: summary.clinicRetained || 0,
+                totalPackagesAmount: isSocio ? auditedTotals.totalPackagesNet : 0,
+                totalPackagesCount: isSocio ? auditedTotals.totalPackagesCount : 0,
+                packageAuditDetails: isSocio ? packages.filter(p => selectedPackageIds.includes(p.packageId)) : [],
+                totalCoverageDeductions: 0,
+                netAmount: summary.netAmount,
+                verifiedSessionsCount: summary.totalSessions,
+                auditDetails: auditedTotals.sessionAuditSnapshot,
+                notes: notes.trim() || undefined
+            };
+            await onApprove(payload, summary.advanceIds || selectedAdvanceIds);
         } finally {
             setSubmitting(false);
         }
@@ -3721,13 +4464,22 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
     }
 
     return (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-2 sm:p-4 animate-fade-in">
-            <div className="relative z-0 bg-white rounded-3xl shadow-2xl max-w-7xl w-full max-h-[96vh] flex flex-col overflow-hidden border border-gray-100">
-                {/* Cabeçalho */}
-                <div className="px-6 py-3.5 border-b border-gray-100 bg-gradient-to-r from-blue-50/80 via-indigo-50/50 to-white flex items-center justify-between shrink-0 flex-wrap gap-3">
+        <div className="fixed inset-0 z-50 bg-slate-50 flex flex-col h-screen w-screen overflow-hidden animate-fade-in">
+            <div className="relative z-0 bg-slate-50 flex flex-col h-full w-full overflow-hidden">
+                {/* Top Bar / Cabeçalho Limpo e Profissional */}
+                <div className="px-6 py-3 bg-white border-b border-slate-200 flex items-center justify-between shrink-0 flex-wrap gap-3 shadow-2xs">
                     <div className="flex items-center gap-3">
+                        <button
+                            type="button"
+                            onClick={onClose}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 transition-colors cursor-pointer mr-2 shadow-2xs"
+                        >
+                            <ArrowLeft className="w-4 h-4" />
+                            <span>Voltar ao Financeiro</span>
+                        </button>
+
                         <div
-                            className="w-10 h-10 rounded-2xl flex items-center justify-center text-white font-bold shadow-sm overflow-hidden shrink-0"
+                            className="w-9 h-9 rounded-xl flex items-center justify-center text-white font-bold text-sm shadow-2xs overflow-hidden shrink-0 border border-slate-200"
                             style={{ backgroundColor: professional.color || '#2563EB' }}
                         >
                             {professional.avatarUrl ? (
@@ -3738,52 +4490,51 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                         </div>
                         <div>
                             <div className="flex items-center gap-2">
-                                <h3 className="text-base font-black text-gray-900 leading-tight">
-                                    Auditoria & Fechamento Financeiro: {professional.name}
+                                <h3 className="text-sm sm:text-base font-bold text-slate-900 leading-tight">
+                                    Auditoria & Fechamento: {professional.name}
                                 </h3>
+                                <span className="text-[10px] font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded-full border border-slate-200 uppercase tracking-wide">
+                                    Regime: {professional.contractType?.toUpperCase() || 'PJ'}
+                                </span>
                                 {professional.contractType === 'socio' && (
-                                    <span className="text-[10px] font-black text-amber-700 bg-amber-100 px-2 py-0.5 rounded-full border border-amber-300 flex items-center gap-1">
+                                    <span className="text-[10px] font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200 flex items-center gap-1">
                                         <Crown className="w-3 h-3 text-amber-600" />
-                                        Sócio da Clínica
+                                        Sócio Gestor
                                     </span>
                                 )}
                             </div>
-                            <div className="flex items-center gap-2 mt-0.5">
-                                <span className="text-xs font-bold text-blue-700 uppercase tracking-wide">
-                                    Regime: {professional.contractType?.toUpperCase() || 'PJ'}
-                                </span>
-                                <span className="text-gray-300">•</span>
-                                <span className="text-xs text-gray-500 font-medium">
-                                    Período: {formatDateBR(periodStart)} até {formatDateBR(periodEnd)}
-                                </span>
+                            <div className="flex items-center gap-2 mt-0.5 text-xs text-slate-500 font-medium">
+                                <span>Especialidade: <strong className="text-slate-700 font-semibold">{professional.specialty}</strong></span>
+                                <span className="text-slate-300">•</span>
+                                <span>Período: <strong className="text-slate-700 font-semibold">{formatDateBR(periodStart)} até {formatDateBR(periodEnd)}</strong></span>
                             </div>
                         </div>
                     </div>
 
                     {/* Toggle: Cobrar Taxa da Clínica & Botão Fechar */}
                     <div className="flex items-center gap-3">
-                        <div className="flex items-center gap-2.5 bg-white px-3.5 py-1.5 rounded-xl border border-gray-200 shadow-2xs">
+                        <div className="flex items-center gap-2.5 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200">
                             <div className="text-right">
-                                <p className="text-[9px] uppercase font-bold text-gray-400 leading-tight">Taxa da Clínica</p>
-                                <p className={`text-xs font-bold leading-tight ${chargeClinicFee ? 'text-indigo-700' : 'text-emerald-700'}`}>
+                                <p className="text-[9px] uppercase font-bold text-slate-400 leading-tight">Taxa da Clínica</p>
+                                <p className={`text-xs font-bold leading-tight ${chargeClinicFee ? 'text-blue-700' : 'text-emerald-700'}`}>
                                     {chargeClinicFee ? 'Cobrando Retenção' : 'Isento (100% Repasse)'}
                                 </p>
                             </div>
                             <button
                                 type="button"
                                 onClick={() => setChargeClinicFee(prev => !prev)}
-                                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${chargeClinicFee ? 'bg-indigo-600' : 'bg-emerald-600'}`}
-                                title={chargeClinicFee ? "Clique para isentar taxa da clínica (repasse integral ao profissional)" : "Clique para ativar retenção da taxa da clínica"}
+                                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${chargeClinicFee ? 'bg-blue-600' : 'bg-emerald-600'}`}
+                                title={chargeClinicFee ? "Clique para isentar taxa da clínica" : "Clique para ativar retenção da taxa da clínica"}
                             >
                                 <span
-                                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${chargeClinicFee ? 'translate-x-5' : 'translate-x-0'}`}
+                                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs ring-0 transition duration-200 ease-in-out ${chargeClinicFee ? 'translate-x-4' : 'translate-x-0'}`}
                                 />
                             </button>
                         </div>
 
                         <button
                             onClick={onClose}
-                            className="text-gray-400 hover:text-gray-600 p-2 hover:bg-gray-100 rounded-full transition-all cursor-pointer"
+                            className="text-slate-400 hover:text-slate-700 p-1.5 hover:bg-slate-100 rounded-lg transition-all cursor-pointer"
                             title="Fechar modal"
                         >
                             <X className="w-5 h-5" />
@@ -3792,22 +4543,37 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                 </div>
 
                 {/* Sub-Abas de Navegação da Conferência */}
-                <div className="px-6 pt-3 pb-0 border-b border-gray-200 bg-gray-50 flex items-center justify-between gap-3 shrink-0 flex-wrap">
+                <div className="px-6 pt-2 pb-0 border-b border-slate-200 bg-white flex items-center justify-between gap-3 shrink-0 flex-wrap">
                     <div className="flex items-center gap-2">
                         <button
                             type="button"
+                            onClick={() => setActiveAuditTab('clients')}
+                            className={`px-4 py-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-2 border-b-2 ${activeAuditTab === 'clients'
+                                ? 'border-blue-600 text-blue-600'
+                                : 'border-transparent text-slate-500 hover:text-slate-800'
+                                }`}
+                        >
+                            <Users className="w-4 h-4" />
+                            <span>Visão por Clientes & Pacotes (Planilha)</span>
+                            <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded-full ${activeAuditTab === 'clients' ? 'bg-blue-50 text-blue-700' : 'bg-slate-100 text-slate-600'}`}>
+                                Padrão
+                            </span>
+                        </button>
+
+                        <button
+                            type="button"
                             onClick={() => setActiveAuditTab('packages')}
-                            className={`px-4 py-2.5 rounded-t-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 border-t border-x ${activeAuditTab === 'packages'
-                                ? 'bg-white text-blue-700 border-gray-200 shadow-xs'
-                                : 'bg-gray-100 text-gray-600 border-transparent hover:bg-gray-200'
+                            className={`px-4 py-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-2 border-b-2 ${activeAuditTab === 'packages'
+                                ? 'border-blue-600 text-blue-600'
+                                : 'border-transparent text-slate-500 hover:text-slate-800'
                                 }`}
                         >
                             <Package className="w-4 h-4" />
                             <span>Pacotes Pagos no Mês</span>
-                            <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-full ${activeAuditTab === 'packages' ? 'bg-blue-100 text-blue-800' : 'bg-gray-200 text-gray-700'}`}>
+                            <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded-full ${activeAuditTab === 'packages' ? 'bg-blue-50 text-blue-700' : 'bg-slate-100 text-slate-600'}`}>
                                 {selectedPackageIds.length}/{packages.length}
                             </span>
-                            <span className="text-[10px] font-extrabold text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                            <span className="text-[10px] font-bold font-mono text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
                                 R$ {auditedTotals.totalPackagesNet.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                             </span>
                         </button>
@@ -3815,18 +4581,18 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                         <button
                             type="button"
                             onClick={() => setActiveAuditTab('sessions')}
-                            className={`px-4 py-2.5 rounded-t-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 border-t border-x ${activeAuditTab === 'sessions'
-                                ? 'bg-white text-indigo-700 border-gray-200 shadow-xs'
-                                : 'bg-gray-100 text-gray-600 border-transparent hover:bg-gray-200'
+                            className={`px-4 py-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-2 border-b-2 ${activeAuditTab === 'sessions'
+                                ? 'border-blue-600 text-blue-600'
+                                : 'border-transparent text-slate-500 hover:text-slate-800'
                                 }`}
                         >
                             <Calendar className="w-4 h-4" />
                             <span>Sessões da Agenda & Coberturas</span>
-                            <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-full ${activeAuditTab === 'sessions' ? 'bg-indigo-100 text-indigo-800' : 'bg-gray-200 text-gray-700'}`}>
+                            <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded-full ${activeAuditTab === 'sessions' ? 'bg-blue-50 text-blue-700' : 'bg-slate-100 text-slate-600'}`}>
                                 {selectedSessionIds.length}/{activeSessionsList.length}
                             </span>
                             {auditedTotals.totalCoverageDeductions > 0 && (
-                                <span className="text-[10px] font-black text-red-700 bg-red-50 px-1.5 py-0.5 rounded border border-red-200">
+                                <span className="text-[10px] font-bold font-mono text-red-700 bg-red-50 px-1.5 py-0.2 rounded border border-red-200">
                                     - R$ {auditedTotals.totalCoverageDeductions.toFixed(2)} (cobertura)
                                 </span>
                             )}
@@ -3838,7 +4604,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                         <button
                             type="button"
                             onClick={() => setShowAddPackageModal(true)}
-                            className="mb-2 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
+                            className="mb-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-all flex items-center gap-1.5 cursor-pointer"
                         >
                             <Plus className="w-4 h-4" />
                             <span>Adicionar Pacote Pago</span>
@@ -3848,42 +4614,49 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
 
                 {/* Conteúdo com Scroll */}
                 <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
-                    {/* Alertas Operacionais de Acordo com a Regra do Negócio */}
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                        <div className="p-3 bg-emerald-50/90 rounded-xl border border-emerald-200 flex items-start gap-2.5 text-xs text-emerald-950">
-                            <Package className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                            <div>
-                                <span className="font-bold">Regime de Pacote Inteiro no Mês: </span>
-                                O valor total do pacote pago pelo paciente entra <strong>100% no mês do pagamento</strong>. As sessões na agenda não cobram valor avulso duplicado.
-                            </div>
-                        </div>
-
-                        <div className="p-3 bg-blue-50/90 rounded-xl border border-blue-200 flex items-start gap-2.5 text-xs text-blue-950">
-                            <Wallet className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
-                            <div>
-                                <span className="font-bold">Taxas de Maquininha: </span>
-                                Débito (1,45%) e Crédito (3,51%) abatidos automaticamente. Edite as taxas ou valores em qualquer linha.
-                            </div>
-                        </div>
-
-                        <div className="p-3 bg-indigo-50/90 rounded-xl border border-indigo-200 flex items-start gap-2.5 text-xs text-indigo-950">
-                            <ArrowRightLeft className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
-                            <div>
-                                <span className="font-bold">Cobertura por Colega (Repasse 50%): </span>
-                                Se o atendimento foi coberto por outro profissional, selecione o substituto na coluna <strong>Atendente</strong> para deduzir 50% e creditar ao colega.
-                            </div>
-                        </div>
-                    </div>
+                    {/* ABA 0: VISÃO PLANILHA (CLIENTES & PACOTES) - PADRÃO */}
+                    {activeAuditTab === 'clients' && (
+                        <FinancialClientGrouping
+                            professional={professional}
+                            sessions={activeSessionsList.filter(s => selectedSessionIds.includes(s.id))}
+                            patients={patients}
+                            advances={advances}
+                            periodStart={periodStart}
+                            periodEnd={periodEnd}
+                            packages={packages}
+                            planTemplates={planTemplates}
+                            onAddAdvance={onAddAdvance}
+                            onDeleteAdvance={onDeleteAdvance}
+                            onExportReport={() => {
+                                if (onExportReport) onExportReport(professional.id);
+                            }}
+                            onSavePayroll={(summary) => {
+                                handleApproveFromPlanilha(summary);
+                            }}
+                            onEditClientPackage={(patId) => {
+                                handleOpenEditPatientPlan(patId);
+                            }}
+                        />
+                    )}
 
                     {/* ================================================================= */}
                     {/* ABA 1: PACOTES PAGOS NO MÊS */}
                     {/* ================================================================= */}
                     {activeAuditTab === 'packages' && (
                         <div className="space-y-3">
+                            {!isSocio && (
+                                <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-xl flex items-start gap-2.5 text-xs text-blue-900">
+                                    <AlertCircle className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                                    <div>
+                                        <strong>Modo Consulta / Referência ({professional.contractType?.toUpperCase() || 'PJ'}):</strong> exibindo apenas os pacotes pagos vinculados a <strong>{professional.name}</strong> ou a pacientes atendidos no período. O fechamento líquido é calculado exclusivamente pelas <strong>comissões das sessões auditadas</strong> (os pacotes abaixo não somam 100% no repasse nem zeram o valor unitário das sessões).
+                                    </div>
+                                </div>
+                            )}
+
                             {/* Barra de Ferramentas de Pacotes */}
                             <div className="flex items-center justify-between gap-3 flex-wrap bg-white p-3 rounded-2xl border border-gray-200 shadow-2xs">
-                                <div className="flex items-center gap-3 flex-1 min-w-[280px]">
-                                    <div className="relative flex-1">
+                                <div className="flex items-center gap-3 flex-1 min-w-[280px] flex-wrap">
+                                    <div className="relative flex-1 min-w-[200px]">
                                         <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
                                         <input
                                             type="text"
@@ -3896,8 +4669,8 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                                     <button
                                         type="button"
                                         onClick={() => {
-                                            const allIds = displayedPackages.map(p => p.packageId);
-                                            const allSelected = allIds.every(id => selectedPackageIds.includes(id));
+                                            const allIds = packages.map(p => p.packageId);
+                                            const allSelected = allIds.length > 0 && allIds.every(id => selectedPackageIds.includes(id));
                                             if (allSelected) {
                                                 setSelectedPackageIds(prev => prev.filter(id => !allIds.includes(id)));
                                             } else {
@@ -3906,13 +4679,24 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                                         }}
                                         className="text-xs font-bold text-blue-700 hover:text-blue-900 cursor-pointer flex items-center gap-1.5 shrink-0"
                                     >
-                                        {displayedPackages.every(p => selectedPackageIds.includes(p.packageId)) && displayedPackages.length > 0 ? (
+                                        {packages.length > 0 && packages.every(p => selectedPackageIds.includes(p.packageId)) ? (
                                             <CheckSquare className="w-4 h-4 text-blue-600" />
                                         ) : (
                                             <Square className="w-4 h-4 text-gray-400" />
                                         )}
                                         <span>Marcar Todos ({selectedPackageIds.length}/{packages.length})</span>
                                     </button>
+                                    {unassignedPackages.length > 0 && (
+                                        <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg cursor-pointer shrink-0">
+                                            <input
+                                                type="checkbox"
+                                                checked={showUnassignedPackages}
+                                                onChange={(e) => setShowUnassignedPackages(e.target.checked)}
+                                                className="w-3.5 h-3.5 rounded text-amber-600 cursor-pointer"
+                                            />
+                                            <span>Mostrar sem profissional vinculado ({unassignedPackages.length})</span>
+                                        </label>
+                                    )}
                                 </div>
 
                                 <div className="flex items-center gap-3">
@@ -3972,7 +4756,24 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
 
                                                             {/* Paciente */}
                                                             <td className="py-2 px-3 font-bold text-gray-900 whitespace-nowrap">
-                                                                {pkg.patientName}
+                                                                <div className="flex items-center gap-1.5">
+                                                                    <span>{pkg.patientName}</span>
+                                                                    {pkg.linkSource === 'direct' && (
+                                                                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-bold text-[9px] border border-emerald-200">
+                                                                            Responsável
+                                                                        </span>
+                                                                    )}
+                                                                    {pkg.linkSource === 'agenda' && (
+                                                                        <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 font-bold text-[9px] border border-blue-200">
+                                                                            Atendido no mês
+                                                                        </span>
+                                                                    )}
+                                                                    {pkg.linkSource === 'unassigned' && (
+                                                                        <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-bold text-[9px] border border-amber-200">
+                                                                            Sem profissional
+                                                                        </span>
+                                                                    )}
+                                                                </div>
                                                             </td>
 
                                                             {/* Pacote / Qtd Sessões */}
@@ -4060,14 +4861,34 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
 
                                                             {/* Ações */}
                                                             <td className="py-2 px-3 text-center whitespace-nowrap" onClick={e => e.stopPropagation()}>
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => handleDeletePackage(pkg.packageId)}
-                                                                    className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
-                                                                    title="Remover pacote"
-                                                                >
-                                                                    <Trash2 className="w-3.5 h-3.5" />
-                                                                </button>
+                                                                <div className="inline-flex items-center gap-1">
+                                                                    {pkg.linkSource === 'unassigned' && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => handleAssignPackageToProf(pkg)}
+                                                                            className="px-2 py-1 text-[10px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-all cursor-pointer"
+                                                                            title={`Vincular este pacote a ${professional.name}`}
+                                                                        >
+                                                                            Vincular
+                                                                        </button>
+                                                                    )}
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => handleOpenEditPatientPlan(pkg.patientId, pkg.packageId)}
+                                                                        className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-all cursor-pointer"
+                                                                        title="Editar pacote (sincroniza com a ficha do paciente)"
+                                                                    >
+                                                                        <Edit className="w-3.5 h-3.5" />
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => handleDeletePackage(pkg.packageId)}
+                                                                        className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
+                                                                        title="Remover pacote"
+                                                                    >
+                                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                                    </button>
+                                                                </div>
                                                             </td>
                                                         </tr>
                                                     );
@@ -4186,25 +5007,46 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                                             <span>Marcar / Desmarcar ({displayedSessions.filter(s => selectedSessionIds.includes(s.id)).length}/{displayedSessions.length})</span>
                                         </button>
 
-                                        {/* Ações em Massa de Comissão */}
-                                        <div className="flex items-center gap-1.5 pl-3 border-l border-gray-300">
+                                        {/* Ações em Massa de Comissão (geradas dos serviços reais do profissional + valor livre) */}
+                                        <div className="flex items-center gap-1.5 pl-3 border-l border-gray-300 flex-wrap">
                                             <span className="text-[10px] uppercase font-bold text-gray-500">Comissão em massa:</span>
-                                            <button
-                                                type="button"
-                                                onClick={() => applyBulkCommission(50, 'percentage')}
-                                                className="px-2 py-0.5 bg-blue-100 text-blue-800 hover:bg-blue-200 rounded-md text-[10px] font-bold transition-all cursor-pointer shadow-2xs"
-                                                title="Definir 50% em todas as sessões selecionadas"
-                                            >
-                                                Personal (50%)
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => applyBulkCommission(60, 'percentage')}
-                                                className="px-2 py-0.5 bg-purple-100 text-purple-800 hover:bg-purple-200 rounded-md text-[10px] font-bold transition-all cursor-pointer shadow-2xs"
-                                                title="Definir 60% (Avaliação) em todas as sessões selecionadas"
-                                            >
-                                                Avaliação (60%)
-                                            </button>
+                                            {(professional.services || []).filter(s => s.commissionType === 'percentage').map((svc, idx) => (
+                                                <button
+                                                    key={svc.id || `${svc.serviceName}-${idx}`}
+                                                    type="button"
+                                                    onClick={() => applyBulkCommission(svc.commissionValue, 'percentage')}
+                                                    className="px-2 py-0.5 bg-blue-100 text-blue-800 hover:bg-blue-200 rounded-md text-[10px] font-bold transition-all cursor-pointer shadow-2xs"
+                                                    title={`Aplicar ${svc.commissionValue}% (${svc.serviceName}) em todas as sessões selecionadas`}
+                                                >
+                                                    {svc.serviceName} ({svc.commissionValue}%)
+                                                </button>
+                                            ))}
+                                            <div className="inline-flex items-center gap-1 bg-white border border-gray-300 rounded-md px-1.5 py-0.5">
+                                                <input
+                                                    type="number"
+                                                    min="0"
+                                                    max="100"
+                                                    step="1"
+                                                    placeholder="%"
+                                                    value={bulkCommissionRate}
+                                                    onChange={(e) => setBulkCommissionRate(e.target.value)}
+                                                    className="w-10 text-center text-[10px] font-bold text-gray-800 outline-none bg-transparent"
+                                                />
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        const parsed = parseFloat(bulkCommissionRate);
+                                                        if (isNaN(parsed) || parsed < 0 || parsed > 100) {
+                                                            toast.error('Informe um percentual válido (0 a 100)');
+                                                            return;
+                                                        }
+                                                        applyBulkCommission(parsed, 'percentage');
+                                                    }}
+                                                    className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-900 text-white rounded text-[10px] font-bold cursor-pointer"
+                                                >
+                                                    Aplicar
+                                                </button>
+                                            </div>
                                         </div>
 
                                         {/* Ações em Massa de Forma de Pagamento */}
@@ -4483,15 +5325,15 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
 
                                                             {/* Comissão Profissional (%) */}
                                                             <td className="py-2 px-3 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                                                                <div className="flex items-center justify-center gap-1.5">
-                                                                    <div className="inline-flex items-center gap-0.5 bg-white border border-blue-200 rounded-lg px-1.5 py-0.5 shadow-2xs hover:border-blue-400 focus-within:ring-1 focus-within:ring-blue-500">
+                                                                <div className="flex flex-col items-center justify-center gap-0.5">
+                                                                    <div className={`inline-flex items-center gap-0.5 bg-white border rounded-lg px-1.5 py-0.5 shadow-2xs hover:border-blue-400 focus-within:ring-1 focus-within:ring-blue-500 ${det.missingCommissionRule ? 'border-amber-400 bg-amber-50/40' : 'border-blue-200'}`}>
                                                                         <input
                                                                             type="number"
                                                                             min="0"
                                                                             max="100"
                                                                             step="1"
-                                                                            value={det.isCoveredByOtherProf ? 50 : (professional.contractType === 'socio' ? 100 : 50)}
-                                                                            disabled={professional.contractType === 'socio' && !chargeClinicFee}
+                                                                            value={det.commissionValue}
+                                                                            disabled={isSocio && !chargeClinicFee}
                                                                             onChange={(e) => {
                                                                                 const val = parseFloat(e.target.value);
                                                                                 updateSessionField(s.id, {
@@ -4499,11 +5341,14 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                                                                                     commissionType: 'percentage'
                                                                                 });
                                                                             }}
-                                                                            className="w-8 text-center font-bold text-blue-700 bg-transparent text-xs focus:outline-none disabled:opacity-60"
-                                                                            title="Porcentagem de comissão do profissional"
+                                                                            className="w-9 text-center font-bold text-blue-700 bg-transparent text-xs focus:outline-none disabled:opacity-60"
+                                                                            title={det.missingCommissionRule ? 'Sem regra cadastrada em Equipe → Serviços & Comissões' : 'Porcentagem de comissão do profissional'}
                                                                         />
                                                                         <span className="text-[10px] font-black text-blue-600">%</span>
                                                                     </div>
+                                                                    {det.missingCommissionRule && (
+                                                                        <span className="text-[9px] font-bold text-amber-700">Sem regra</span>
+                                                                    )}
                                                                 </div>
                                                             </td>
 
@@ -4701,86 +5546,92 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                     </div>
                 </div>
 
-                {/* Rodapé Fixo Consolidado com Totais e Ações (Fiel à Planilha Real) */}
-                <div className="border-t border-gray-200 bg-slate-900 text-white p-3.5 sm:px-6 sm:py-3.5 shrink-0 shadow-xl">
-                    <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
-                        {/* Métricas Consolidadas Seguidas da Planilha */}
-                        <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 flex-1">
-                            <div className="bg-slate-800/90 p-2.5 rounded-xl border border-slate-700/80">
-                                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Pacotes Bruto</p>
-                                <h4 className="text-sm sm:text-base font-black text-white">
-                                    R$ {auditedTotals.totalPackagesGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                </h4>
-                                <span className="text-[10px] text-slate-400">{auditedTotals.totalPackagesCount} pacotes</span>
+                {/* Rodapé Fixo Consolidado com Totais e Ações (Design Clean & Minimalista) */}
+                {activeAuditTab !== 'clients' && (
+                    <div className="border-t border-slate-200 bg-white text-slate-900 p-3 sm:px-6 shrink-0 shadow-sm">
+                        <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+                            {/* Métricas Consolidadas Seguidas da Planilha */}
+                            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 flex-1">
+                                <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Total Pacotes Bruto</p>
+                                    <h4 className="text-sm sm:text-base font-bold font-mono text-slate-900">
+                                        R$ {auditedTotals.totalPackagesGross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                    </h4>
+                                    <span className="text-[10px] text-slate-400">{auditedTotals.totalPackagesCount} pacotes</span>
+                                </div>
+
+                                <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-red-600">Taxas Maquininha</p>
+                                    <h4 className="text-sm sm:text-base font-bold font-mono text-red-600">
+                                        - R$ {(auditedTotals.totalPackagesCardFees + auditedTotals.totalSessionsCardFees).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                    </h4>
+                                    <span className="text-[10px] text-slate-400">Conforme taxa informada</span>
+                                </div>
+
+                                <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-blue-600">
+                                        {isSocio ? 'Líquido Pacotes' : 'Comissões Sessões'}
+                                    </p>
+                                    <h4 className="text-sm sm:text-base font-bold font-mono text-blue-600">
+                                        R$ {(isSocio ? auditedTotals.totalPackagesNet : auditedTotals.totalCommissions).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                    </h4>
+                                    <span className="text-[10px] text-slate-400">
+                                        {isSocio ? 'Pós-taxas de cartão' : `${selectedSessionIds.length} sessões auditadas`}
+                                    </span>
+                                </div>
+
+                                <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-amber-600">Coberturas Colegas</p>
+                                    <h4 className="text-sm sm:text-base font-bold font-mono text-amber-600">
+                                        - R$ {auditedTotals.totalCoverageDeductions.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                    </h4>
+                                    <span className="text-[10px] text-slate-400">50% repasse substitutos</span>
+                                </div>
+
+                                <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-amber-600">Vales Deduzidos</p>
+                                    <h4 className="text-sm sm:text-base font-bold font-mono text-amber-600">
+                                        - R$ {auditedTotals.totalAdvancesDeducted.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                    </h4>
+                                    <span className="text-[10px] text-slate-400">{selectedAdvanceIds.length} vales selecionados</span>
+                                </div>
+
+                                <div className="bg-emerald-50/70 p-2.5 rounded-xl border border-emerald-200 flex flex-col justify-center">
+                                    <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-800">Líquido a Pagar Final</p>
+                                    <h3 className="text-base sm:text-lg font-black font-mono text-emerald-700 leading-tight">
+                                        R$ {auditedTotals.netTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                    </h3>
+                                </div>
                             </div>
 
-                            <div className="bg-slate-800/90 p-2.5 rounded-xl border border-slate-700/80">
-                                <p className="text-[10px] font-bold uppercase tracking-wider text-red-400">Taxas Maquininha</p>
-                                <h4 className="text-sm sm:text-base font-black text-red-400">
-                                    - R$ {(auditedTotals.totalPackagesCardFees + auditedTotals.totalSessionsCardFees).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                </h4>
-                                <span className="text-[10px] text-slate-400">Débito 1,45% / Créd. 3,51%</span>
+                            {/* Botões de Ação */}
+                            <div className="flex items-center justify-end gap-2.5 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-slate-200">
+                                <button
+                                    type="button"
+                                    onClick={onClose}
+                                    className="px-4 py-2 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                                >
+                                    Fechar
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={submitting || (selectedPackageIds.length === 0 && selectedSessionIds.length === 0)}
+                                    onClick={handleApproveForm}
+                                    className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                                >
+                                    <ShieldCheck className="w-4 h-4" />
+                                    {submitting ? 'Aprovando...' : 'Aprovar Fechamento & Gerar Pagamento'}
+                                </button>
                             </div>
-
-                            <div className="bg-slate-800/90 p-2.5 rounded-xl border border-slate-700/80">
-                                <p className="text-[10px] font-bold uppercase tracking-wider text-blue-400">Líquido Pacotes</p>
-                                <h4 className="text-sm sm:text-base font-black text-blue-400">
-                                    R$ {auditedTotals.totalPackagesNet.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                </h4>
-                                <span className="text-[10px] text-blue-300/80">Pós-taxas de cartão</span>
-                            </div>
-
-                            <div className="bg-slate-800/90 p-2.5 rounded-xl border border-slate-700/80">
-                                <p className="text-[10px] font-bold uppercase tracking-wider text-amber-400">Coberturas Colegas</p>
-                                <h4 className="text-sm sm:text-base font-black text-amber-400">
-                                    - R$ {auditedTotals.totalCoverageDeductions.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                </h4>
-                                <span className="text-[10px] text-amber-300/80">50% repasse substitutos</span>
-                            </div>
-
-                            <div className="bg-slate-800/90 p-2.5 rounded-xl border border-slate-700/80">
-                                <p className="text-[10px] font-bold uppercase tracking-wider text-amber-400">Vales Deduzidos</p>
-                                <h4 className="text-sm sm:text-base font-black text-amber-400">
-                                    - R$ {auditedTotals.totalAdvancesDeducted.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                </h4>
-                                <span className="text-[10px] text-amber-300/80">{selectedAdvanceIds.length} vales selecionados</span>
-                            </div>
-
-                            <div className="bg-emerald-950/70 p-2.5 rounded-xl border border-emerald-500/50 flex flex-col justify-center">
-                                <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">Líquido a Pagar Final</p>
-                                <h3 className="text-base sm:text-xl font-black text-emerald-400 leading-tight">
-                                    R$ {auditedTotals.netTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                </h3>
-                            </div>
-                        </div>
-
-                        {/* Botões de Ação */}
-                        <div className="flex items-center justify-end gap-2.5 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-slate-800">
-                            <button
-                                type="button"
-                                onClick={onClose}
-                                className="px-4 py-2.5 border border-slate-700 rounded-xl text-xs font-bold text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer"
-                            >
-                                Fechar
-                            </button>
-                            <button
-                                type="button"
-                                disabled={submitting || (selectedPackageIds.length === 0 && selectedSessionIds.length === 0)}
-                                onClick={handleApproveForm}
-                                className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-lg shadow-blue-600/30 transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
-                            >
-                                <ShieldCheck className="w-4 h-4" />
-                                {submitting ? 'Aprovando...' : 'Aprovar Fechamento & Gerar Pagamento'}
-                            </button>
                         </div>
                     </div>
-                </div>
+                )}
             </div>
 
             {/* MODAL: ADICIONAR NOVO PACOTE PAGO NA CONFERÊNCIA */}
             {showAddPackageModal && (
                 <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center z-[100] p-4 animate-fade-in" style={{ zIndex: 100 }}>
-                    <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full p-6 space-y-4 border border-gray-100">
+                    <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 space-y-4 border border-gray-100">
                         <div className="flex items-center justify-between pb-3 border-b border-gray-100">
                             <div className="flex items-center gap-2.5">
                                 <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
@@ -4829,31 +5680,25 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                                 <label className="block text-xs font-bold text-gray-700 mb-1">
                                     Plano / Pacote Cadastrado
                                 </label>
-                                <select
+                                <PlanTemplateCombobox
+                                    templates={planTemplates}
                                     value={newPkgTemplate}
-                                    onChange={e => {
-                                        const tId = e.target.value;
+                                    unitId={selectedUnit !== 'ALL' ? selectedUnit : undefined}
+                                    placeholder="Buscar por nome ou valor (ex.: 190, natacao 190)..."
+                                    onSelect={(tId, t) => {
                                         setNewPkgTemplate(tId);
-                                        const t = PACKAGE_TEMPLATES.find(tpl => tpl.id === tId);
                                         if (t) {
                                             setNewPkgName(t.name);
-                                            setNewPkgSessions(t.sessions);
-                                            setNewPkgPrice(t.price);
+                                            setNewPkgSessions(t.sessions || 0);
+                                            setNewPkgPrice(t.price || 0);
                                         }
                                     }}
-                                    className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500 bg-white"
-                                >
-                                    {PACKAGE_TEMPLATES.map(tpl => (
-                                        <option key={tpl.id} value={tpl.id}>
-                                            {tpl.name} {tpl.id !== 'CUSTOM' ? `(R$ ${tpl.price.toFixed(2)})` : ''}
-                                        </option>
-                                    ))}
-                                </select>
+                                />
                             </div>
 
                             {/* Nome e Qtd Sessões */}
-                            <div className="grid grid-cols-3 gap-2">
-                                <div className="col-span-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <div className="sm:col-span-2">
                                     <label className="block text-xs font-bold text-gray-700 mb-1">Nome do Pacote</label>
                                     <input
                                         type="text"
@@ -4877,7 +5722,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                             </div>
 
                             {/* Valor Bruto e Data do Pagamento */}
-                            <div className="grid grid-cols-2 gap-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                 <div>
                                     <label className="block text-xs font-bold text-gray-700 mb-1">Valor Bruto (R$)</label>
                                     <input
@@ -4903,7 +5748,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                             </div>
 
                             {/* Forma de Pagamento e Taxa Maquininha */}
-                            <div className="grid grid-cols-2 gap-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                 <div>
                                     <label className="block text-xs font-bold text-gray-700 mb-1">Forma de Pagamento</label>
                                     <select
@@ -4970,7 +5815,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             {/* Modal de Confirmação: Transferência para Conferência Individual */}
             {transferModal && (
                 <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center z-[100] p-4 animate-fade-in" style={{ zIndex: 100 }}>
-                    <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-5 space-y-4 border border-gray-100">
+                    <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 border border-gray-100">
                         <div className="flex items-center gap-3">
                             <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center justify-center text-indigo-700 shrink-0">
                                 <ArrowRightLeft className="w-5 h-5" />
@@ -5064,11 +5909,254 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                 </div>
             )}
 
+            {/* Modal de Edição de Pacote do Paciente (sincronizado com Ficha do Paciente & Caixa) */}
+            {editPatientPlanModal && (
+                <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+                    <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl overflow-hidden animate-fade-in">
+                        <div className="px-6 py-4 bg-slate-50 border-b border-slate-100 flex items-center justify-between">
+                            <div>
+                                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                                    <Package className="w-4 h-4 text-blue-600" />
+                                    {editPatientPlanModal.planId ? 'Editar Pacote do Paciente' : 'Lançar Pacote para o Paciente'}
+                                </h3>
+                                <p className="text-xs text-slate-500 mt-0.5">
+                                    Paciente: <strong className="text-slate-800">{editPatientPlanModal.patientName}</strong> • Atualiza automaticamente a ficha financeira do paciente e o caixa.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setEditPatientPlanModal(null)}
+                                className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 rounded-lg cursor-pointer"
+                            >
+                                <X className="w-4 h-4" />
+                            </button>
+                        </div>
+
+                        <form onSubmit={handleSaveEditedPatientPlan} className="p-6 space-y-4">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
+                                        Trocar por Modelo Cadastrado
+                                    </label>
+                                    <PlanTemplateCombobox
+                                        templates={planTemplates}
+                                        unitId={editPatientPlanModal.patientUnitId}
+                                        resetAfterSelect
+                                        placeholder="Buscar por nome ou valor (ex.: 190, pilates 320)..."
+                                        onSelect={(_id, tmpl) => {
+                                            if (!tmpl) return;
+                                            setEditPatientPlanModal(prev => prev ? {
+                                                ...prev,
+                                                name: tmpl.name,
+                                                totalSessions: tmpl.sessions,
+                                                remainingSessions: Math.min(prev.remainingSessions, tmpl.sessions),
+                                                price: Number(tmpl.price || 0)
+                                            } : null);
+                                        }}
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
+                                        Nome do Pacote / Modalidade *
+                                    </label>
+                                    <input
+                                        type="text"
+                                        required
+                                        value={editPatientPlanModal.name}
+                                        onChange={(e) => setEditPatientPlanModal(prev => prev ? { ...prev, name: e.target.value } : null)}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Total Sessões *</label>
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        required
+                                        value={editPatientPlanModal.totalSessions === 0 ? '' : String(editPatientPlanModal.totalSessions)}
+                                        onChange={(e) => {
+                                            const val = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                            setEditPatientPlanModal(prev => prev ? {
+                                                ...prev,
+                                                totalSessions: val,
+                                                remainingSessions: Math.min(prev.remainingSessions, val)
+                                            } : null);
+                                        }}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Já Realizadas</label>
+                                    <input
+                                        type="number"
+                                        min={0}
+                                        max={editPatientPlanModal.totalSessions}
+                                        placeholder="0"
+                                        value={(() => {
+                                            const done = Math.max(0, editPatientPlanModal.totalSessions - editPatientPlanModal.remainingSessions);
+                                            return done === 0 ? '' : String(done);
+                                        })()}
+                                        onChange={(e) => {
+                                            const done = Math.max(0, Math.min(editPatientPlanModal.totalSessions, parseInt(e.target.value, 10) || 0));
+                                            setEditPatientPlanModal(prev => prev ? {
+                                                ...prev,
+                                                remainingSessions: Math.max(0, prev.totalSessions - done)
+                                            } : null);
+                                        }}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-emerald-700 outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Saldo Restante</label>
+                                    <input
+                                        type="number"
+                                        min={0}
+                                        max={editPatientPlanModal.totalSessions}
+                                        placeholder="0"
+                                        value={editPatientPlanModal.remainingSessions === 0 ? '' : String(editPatientPlanModal.remainingSessions)}
+                                        onChange={(e) => {
+                                            const rem = Math.max(0, Math.min(editPatientPlanModal.totalSessions, parseInt(e.target.value, 10) || 0));
+                                            setEditPatientPlanModal(prev => prev ? { ...prev, remainingSessions: rem } : null);
+                                        }}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-blue-600 outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Valor Total R$</label>
+                                    <input
+                                        type="number"
+                                        min={0}
+                                        step="0.01"
+                                        placeholder="0.00"
+                                        value={editPatientPlanModal.price === 0 ? '' : String(editPatientPlanModal.price)}
+                                        onChange={(e) => setEditPatientPlanModal(prev => prev ? { ...prev, price: e.target.value === '' ? 0 : Math.max(0, Number(e.target.value)) } : null)}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                    {editPatientPlanModal.totalSessions > 0 && editPatientPlanModal.price > 0 && (
+                                        <span className="text-[10px] font-mono text-emerald-700 block mt-0.5">
+                                            R$ {(editPatientPlanModal.price / editPatientPlanModal.totalSessions).toFixed(2)}/aula
+                                        </span>
+                                    )}
+                                </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Forma Pagamento</label>
+                                    <select
+                                        value={editPatientPlanModal.paymentMethod}
+                                        onChange={(e) => setEditPatientPlanModal(prev => prev ? { ...prev, paymentMethod: e.target.value } : null)}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                    >
+                                        <option value="pix">PIX</option>
+                                        <option value="boleto">Boleto</option>
+                                        <option value="cartao_credito">Cartão de Crédito</option>
+                                        <option value="cartao_debito">Cartão de Débito</option>
+                                        <option value="dinheiro">Dinheiro</option>
+                                        <option value="ted">Transferência / TED</option>
+                                        <option value="convenio">Convênio</option>
+                                        <option value="cheque">Cheque</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Status Pagamento</label>
+                                    <select
+                                        value={editPatientPlanModal.paymentStatus}
+                                        onChange={(e) => setEditPatientPlanModal(prev => prev ? { ...prev, paymentStatus: e.target.value as 'paid' | 'pending' } : null)}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                    >
+                                        <option value="paid">Confirmado / Pago</option>
+                                        <option value="pending">Pendente / A Cobrar</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Profissional Responsável</label>
+                                    <select
+                                        value={editPatientPlanModal.professionalId}
+                                        onChange={(e) => setEditPatientPlanModal(prev => prev ? { ...prev, professionalId: e.target.value } : null)}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                    >
+                                        <option value="">Opcional...</option>
+                                        {clinicalProfessionals.map(p => (
+                                            <option key={p.id} value={p.id}>{p.name}</option>
+                                        ))}
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Data do Pagamento</label>
+                                    <input
+                                        type="date"
+                                        disabled={editPatientPlanModal.paymentStatus !== 'paid'}
+                                        value={editPatientPlanModal.paymentDate}
+                                        onChange={(e) => setEditPatientPlanModal(prev => prev ? { ...prev, paymentDate: e.target.value } : null)}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-45"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Data de Validade</label>
+                                    <input
+                                        type="date"
+                                        value={editPatientPlanModal.expiresAt}
+                                        onChange={(e) => setEditPatientPlanModal(prev => prev ? { ...prev, expiresAt: e.target.value } : null)}
+                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                    <div className="flex items-center gap-1 mt-1">
+                                        {[7, 15, 30].map(days => (
+                                            <button
+                                                key={days}
+                                                type="button"
+                                                onClick={() => {
+                                                    const todayIso = getLocalTodayIso();
+                                                    const base = editPatientPlanModal.expiresAt && editPatientPlanModal.expiresAt >= todayIso
+                                                        ? editPatientPlanModal.expiresAt
+                                                        : todayIso;
+                                                    const next = addDaysToIso(base, days);
+                                                    setEditPatientPlanModal(prev => prev ? { ...prev, expiresAt: next } : null);
+                                                    toast.success(`Validade prorrogada em +${days}d → ${formatIsoToBr(next)}`);
+                                                }}
+                                                className="px-1.5 py-0.5 text-[10px] font-bold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded cursor-pointer"
+                                            >
+                                                +{days}d
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                                <button
+                                    type="button"
+                                    onClick={() => setEditPatientPlanModal(null)}
+                                    className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+                                >
+                                    Cancelar
+                                </button>
+                                <button
+                                    type="submit"
+                                    disabled={editPatientPlanModal.saving}
+                                    className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                                >
+                                    <Save className="w-3.5 h-3.5" />
+                                    {editPatientPlanModal.saving ? 'Salvando...' : 'Salvar e Sincronizar'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
+
             {/* Modal de Edição Detalhada da Sessão (Data/Hora, Paciente, Procedimento, Pacote) */}
             {editingSessionForAudit && (
                 <AuditEditSessionModal
                     session={editingSessionForAudit}
                     patients={patients}
+                    planTemplates={planTemplates}
                     currentUnit={selectedUnit}
                     allUnits={units}
                     onClose={() => setEditingSessionForAudit(null)}
@@ -5346,18 +6434,18 @@ const ExportReportModal: React.FC<ExportReportModalProps> = ({
                 const rateLabel = r.calculation?.rateLabel || '';
 
                 const row = [
-                    `"${profName}"`,
-                    sDate,
-                    sTime,
-                    `"${patName}"`,
-                    `"${sType}"`,
-                    `"${pkg}"`,
-                    `"${status}"`,
+                    sanitizeCsvCell(profName),
+                    sanitizeCsvCell(sDate),
+                    sanitizeCsvCell(sTime),
+                    sanitizeCsvCell(patName),
+                    sanitizeCsvCell(sType),
+                    sanitizeCsvCell(pkg),
+                    sanitizeCsvCell(status),
                     safePrice.toFixed(2).replace('.', ','),
-                    `"${rateLabel}"`,
+                    sanitizeCsvCell(rateLabel),
                     safeCommission.toFixed(2).replace('.', ','),
                     safeClinic.toFixed(2).replace('.', ','),
-                    `"${uName}"`
+                    sanitizeCsvCell(uName)
                 ];
                 csvRows.push(row.join(';'));
             });
@@ -5416,10 +6504,17 @@ const ExportReportModal: React.FC<ExportReportModalProps> = ({
                                 onChange={e => setSelectedProfId(e.target.value)}
                                 className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs font-bold bg-white text-gray-800 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                             >
-                                <option value="ALL">Todos os Profissionais</option>
-                                {professionals.filter(isClinicalProfessional).map(p => (
-                                    <option key={p.id} value={p.id}>{p.name} ({p.specialty})</option>
-                                ))}
+                                <option value="ALL">Todos os Colaboradores (Equipe Completa)</option>
+                                <optgroup label="Corpo Clínico">
+                                    {professionals.filter(p => !p.roles?.includes('secretary') && !p.specialty?.toLowerCase().includes('secret')).map(p => (
+                                        <option key={p.id} value={p.id}>{p.name} ({p.specialty})</option>
+                                    ))}
+                                </optgroup>
+                                <optgroup label="Recepção & Secretárias">
+                                    {professionals.filter(p => p.roles?.includes('secretary') || p.specialty?.toLowerCase().includes('secret')).map(p => (
+                                        <option key={p.id} value={p.id}>{p.name} ({p.specialty || 'Recepção'})</option>
+                                    ))}
+                                </optgroup>
                             </select>
                         </div>
 
@@ -5595,7 +6690,7 @@ const ExportReportModal: React.FC<ExportReportModalProps> = ({
                     </div>
 
                     {/* Tabela Detalhada com visual para impressão */}
-                    <div className="border border-gray-200 rounded-2xl overflow-hidden shadow-xs">
+                    <div className="border border-gray-200 rounded-2xl overflow-x-auto shadow-xs">
                         <table className="w-full text-left text-xs border-collapse">
                             <thead>
                                 <tr className="bg-gray-100/80 text-[10px] font-bold text-gray-600 uppercase border-b border-gray-200">
@@ -5741,7 +6836,7 @@ const AdvanceModal = ({
 
     return (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center z-50 p-4 animate-fade-in">
-            <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden border border-gray-100">
+            <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto border border-gray-100">
                 <div className="flex justify-between items-center px-6 py-4 border-b border-gray-100 bg-amber-50/40">
                     <div>
                         <h3 className="text-base font-bold text-gray-900 flex items-center gap-2">
@@ -5772,7 +6867,7 @@ const AdvanceModal = ({
                         </select>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
                                 Valor do Vale (R$) *
@@ -5802,7 +6897,7 @@ const AdvanceModal = ({
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
                                 Forma de Pagamento
@@ -5922,7 +7017,7 @@ const ExpenseModal = ({
 
     return (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center z-50 p-4 animate-fade-in">
-            <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden border border-gray-100">
+            <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto border border-gray-100">
                 <div className="flex justify-between items-center px-6 py-4 border-b border-gray-100 bg-red-50/40">
                     <div>
                         <h3 className="text-base font-bold text-gray-900 flex items-center gap-2">
@@ -5951,7 +7046,7 @@ const ExpenseModal = ({
                         />
                     </div>
 
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
                                 Valor (R$) *
@@ -5981,7 +7076,7 @@ const ExpenseModal = ({
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
                                 Categoria
@@ -6069,14 +7164,9 @@ const RevenueModal = ({
     const [feePercentage, setFeePercentage] = useState<number>(0);
     const [submitting, setSubmitting] = useState(false);
 
-    // Ajustar taxa padrão conforme forma de pagamento (SumUp 1.45% Débito, 3.51% Crédito)
     const handleMethodChange = (newMethod: any) => {
         setPaymentMethod(newMethod);
-        if (newMethod === 'credit_card') {
-            setFeePercentage(3.51);
-        } else if (newMethod === 'debit_card') {
-            setFeePercentage(1.45);
-        } else {
+        if (newMethod !== 'credit_card' && newMethod !== 'debit_card') {
             setFeePercentage(0);
         }
     };
@@ -6113,7 +7203,7 @@ const RevenueModal = ({
 
     return (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center z-50 p-4 animate-fade-in">
-            <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden border border-gray-100">
+            <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto border border-gray-100">
                 <div className="flex justify-between items-center px-6 py-4 border-b border-gray-100 bg-emerald-50/40">
                     <div>
                         <h3 className="text-base font-bold text-gray-900 flex items-center gap-2">
@@ -6162,7 +7252,7 @@ const RevenueModal = ({
                         />
                     </div>
 
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
                                 Valor Bruto Pago (R$) *
@@ -6192,7 +7282,7 @@ const RevenueModal = ({
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
                                 Forma de Pagamento
@@ -6202,11 +7292,11 @@ const RevenueModal = ({
                                 onChange={e => handleMethodChange(e.target.value)}
                                 className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs font-medium outline-none bg-white cursor-pointer"
                             >
-                                <option value="pix">PIX (0% taxa)</option>
-                                <option value="credit_card">Cartão de Crédito (SumUp 3.51%)</option>
-                                <option value="debit_card">Cartão de Débito (SumUp 1.45%)</option>
-                                <option value="cash">Dinheiro em Espécie (0%)</option>
-                                <option value="bank_transfer">Transferência Bancária (0%)</option>
+                                <option value="pix">PIX</option>
+                                <option value="credit_card">Cartão de Crédito</option>
+                                <option value="debit_card">Cartão de Débito</option>
+                                <option value="cash">Dinheiro em Espécie</option>
+                                <option value="bank_transfer">Transferência Bancária</option>
                             </select>
                         </div>
 
@@ -6318,7 +7408,7 @@ const PaymentModal = ({
 
     return (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center z-50 p-4 animate-fade-in">
-            <div className="bg-white rounded-2xl shadow-2xl max-w-xl w-full overflow-hidden border border-gray-100">
+            <div className="bg-white rounded-2xl shadow-2xl max-w-xl w-full max-h-[90vh] overflow-y-auto border border-gray-100">
                 <div className="flex justify-between items-center px-6 py-4 border-b border-gray-100 bg-gray-50/50">
                     <div>
                         <h3 className="text-base font-bold text-gray-900 flex items-center gap-2">
@@ -6355,7 +7445,7 @@ const PaymentModal = ({
 
                     <div>
                         <label className="text-xs font-bold text-gray-700 uppercase tracking-wider block mb-2">Forma de Efetivação</label>
-                        <div className="grid grid-cols-2 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                             {paymentMethods.map(option => {
                                 const isSelected = method === option.value;
                                 return (
