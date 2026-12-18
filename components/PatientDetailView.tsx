@@ -142,12 +142,37 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
     const [planTotalPaid, setPlanTotalPaid] = useState<number>(0);
     const [planAmountPaidNow, setPlanAmountPaidNow] = useState<number>(0);
     const [planPaymentStatus, setPlanPaymentStatus] = useState<'paid' | 'partial' | 'pending'>('paid');
+    const [planUseSplitPayment, setPlanUseSplitPayment] = useState<boolean>(false);
+    const [planPaymentSplits, setPlanPaymentSplits] = useState<Array<{ paymentMethod: string; amount: number }>>([
+        { paymentMethod: 'dinheiro', amount: 0 },
+        { paymentMethod: 'pix', amount: 0 }
+    ]);
     const [abateModalPlan, setAbateModalPlan] = useState<any | null>(null);
     const [abateAmount, setAbateAmount] = useState<number>(0);
     const [abateMethod, setAbateMethod] = useState<string>('pix');
+    const [abateUseSplitPayment, setAbateUseSplitPayment] = useState<boolean>(false);
+    const [abatePaymentSplits, setAbatePaymentSplits] = useState<Array<{ paymentMethod: string; amount: number }>>([
+        { paymentMethod: 'dinheiro', amount: 0 },
+        { paymentMethod: 'pix', amount: 0 }
+    ]);
     const [abateDate, setAbateDate] = useState<string>(() => getLocalTodayIso());
     const [abateNotes, setAbateNotes] = useState<string>('');
     const [savingAbate, setSavingAbate] = useState<boolean>(false);
+
+    const formatPaymentMethodSummary = (method?: string | null, history?: any[] | null): { label: string; title?: string } => {
+        const list = Array.isArray(history) ? history : [];
+        const uniqueMethods = Array.from(new Set(list.map((h: any) => String(h.paymentMethod || '').toUpperCase()).filter(Boolean)));
+        if ((method || '').toLowerCase() === 'misto' || uniqueMethods.length > 1) {
+            const detail = list
+                .map((h: any) => `${String(h.paymentMethod || '').toUpperCase()}: R$ ${Number(h.amount || 0).toFixed(2)}`)
+                .join(' + ');
+            return {
+                label: uniqueMethods.length > 0 ? `MISTO (${uniqueMethods.join(' + ')})` : 'MISTO',
+                title: detail || undefined
+            };
+        }
+        return { label: String(method || '').toUpperCase() };
+    };
     const [planPaymentMethod, setPlanPaymentMethod] = useState<string>('pix');
     const [planInstallments, setPlanInstallments] = useState<number>(1);
     const [planSplitMonthly, setPlanSplitMonthly] = useState<boolean>(false);
@@ -309,8 +334,14 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
             setPlanTotalSessions(0);
             setPlanRemainingSessions(0);
             setPlanTotalPaid(0);
+            setPlanAmountPaidNow(0);
             setPlanPaymentStatus('paid');
             setPlanPaymentMethod('pix');
+            setPlanUseSplitPayment(false);
+            setPlanPaymentSplits([
+                { paymentMethod: 'dinheiro', amount: 0 },
+                { paymentMethod: 'pix', amount: 0 }
+            ]);
             setPlanProfessionalId('');
             setPlanWeeklyFreq('manual');
             setPlanIsCombo(false);
@@ -367,6 +398,10 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
             toast.error('Informe o nome do plano');
             return;
         }
+        if (!planProfessionalId) {
+            toast.error('Selecione o profissional responsável pelo plano.');
+            return;
+        }
 
         let cleanedQuotas: PlanModalityQuota[] | null = null;
         let finalTotalSessions = Number(planTotalSessions);
@@ -398,30 +433,67 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
         try {
             const expiryDate = planExpiryDate || null;
             const totalValue = Number(planTotalPaid || 0);
-            const rawPaidNow = planPaymentStatus === 'paid'
-                ? totalValue
-                : planPaymentStatus === 'partial'
-                    ? Math.max(0, Math.min(totalValue, Number(planAmountPaidNow || 0)))
-                    : 0;
+            const useSplits = planUseSplitPayment && planPaymentStatus !== 'pending';
+            const validSplits = useSplits
+                ? planPaymentSplits
+                    .filter(s => Number(s.amount || 0) > 0)
+                    .map(s => ({ paymentMethod: s.paymentMethod || 'pix', amount: Number(Number(s.amount).toFixed(2)) }))
+                : [];
+            const splitsSum = Number(validSplits.reduce((acc, s) => acc + s.amount, 0).toFixed(2));
 
-            if (planPaymentStatus === 'partial' && (rawPaidNow <= 0 || rawPaidNow >= totalValue)) {
+            if (useSplits) {
+                if (validSplits.length < 2) {
+                    toast.error('Informe pelo menos 2 formas de pagamento com valores maiores que R$ 0,00.');
+                    setSavingPlan(false);
+                    return;
+                }
+                if (planPaymentStatus === 'paid' && Math.abs(splitsSum - totalValue) > 0.01) {
+                    toast.error(`A soma das formas (R$ ${splitsSum.toFixed(2)}) deve ser igual ao valor total do plano (R$ ${totalValue.toFixed(2)}), ou selecione "Pago Parcial".`);
+                    setSavingPlan(false);
+                    return;
+                }
+                if (planPaymentStatus === 'partial' && splitsSum >= totalValue) {
+                    toast.error('No pagamento parcial, a soma paga agora deve ser menor que o valor total do plano.');
+                    setSavingPlan(false);
+                    return;
+                }
+            }
+
+            const rawPaidNow = useSplits
+                ? Math.min(totalValue, splitsSum)
+                : planPaymentStatus === 'paid'
+                    ? totalValue
+                    : planPaymentStatus === 'partial'
+                        ? Math.max(0, Math.min(totalValue, Number(planAmountPaidNow || 0)))
+                        : 0;
+
+            if (!useSplits && planPaymentStatus === 'partial' && (rawPaidNow <= 0 || rawPaidNow >= totalValue)) {
                 toast.error('No pagamento parcial, informe um valor pago agora maior que R$ 0 e menor que o valor total do plano.');
                 setSavingPlan(false);
                 return;
             }
 
             const effectiveStatus: 'paid' | 'partial' | 'pending' =
-                rawPaidNow <= 0 ? 'pending' : (totalValue > 0 && rawPaidNow >= totalValue ? 'paid' : 'partial');
+                rawPaidNow <= 0 ? 'pending' : (totalValue > 0 && rawPaidNow >= totalValue - 0.009 ? 'paid' : 'partial');
             const payDate = rawPaidNow > 0 ? (planPaymentDate || getLocalTodayIso()) : null;
-            const initialHistory = rawPaidNow > 0
-                ? [{
-                    id: `pay-${Date.now()}`,
+            const storedMethod = useSplits ? 'misto' : planPaymentMethod;
+            const initialHistory = useSplits
+                ? validSplits.map((s, idx) => ({
+                    id: `pay-${Date.now()}-${idx}`,
                     date: payDate || getLocalTodayIso(),
-                    amount: rawPaidNow,
-                    paymentMethod: planPaymentMethod,
-                    notes: effectiveStatus === 'partial' ? 'Entrada / Pagamento parcial' : 'Pagamento integral'
-                }]
-                : [];
+                    amount: s.amount,
+                    paymentMethod: s.paymentMethod,
+                    notes: effectiveStatus === 'partial' ? 'Entrada / Pagamento combinado' : 'Pagamento combinado'
+                }))
+                : (rawPaidNow > 0
+                    ? [{
+                        id: `pay-${Date.now()}`,
+                        date: payDate || getLocalTodayIso(),
+                        amount: rawPaidNow,
+                        paymentMethod: planPaymentMethod,
+                        notes: effectiveStatus === 'partial' ? 'Entrada / Pagamento parcial' : 'Pagamento integral'
+                    }]
+                    : []);
 
             // 1. Criar novo registro no histórico patient_plans
             const createdPlan = await patientPlansApi.create({
@@ -434,13 +506,13 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                 paymentHistory: initialHistory,
                 expiresAt: expiryDate,
                 paymentDate: payDate,
-                paymentMethod: planPaymentMethod,
+                paymentMethod: storedMethod,
                 paymentStatus: effectiveStatus,
                 professionalId: planProfessionalId || null,
                 modalityQuotas: cleanedQuotas
             });
 
-            // 2. Se houve pagamento (integral ou parcial), integrar no Caixa apenas o valor efetivamente recebido agora
+            // 2. Se houve pagamento (integral, parcial ou misto), integrar no Caixa
             const profObj = professionals.find(p => p.id === planProfessionalId);
             await revenuesApi.syncPlanRevenue({
                 planId: createdPlan.id,
@@ -450,10 +522,11 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                 amount: rawPaidNow,
                 date: payDate || getLocalTodayIso(),
                 description: `${effectiveStatus === 'partial' ? 'Pacote (Parcial)' : 'Pacote'}: ${customPlanName.trim()} - Paciente: ${patient.name}${profObj ? ` (Prof. ${profObj.name})` : ''}`,
-                paymentMethod: planPaymentMethod,
+                paymentMethod: storedMethod,
                 isPaid: rawPaidNow > 0,
-                installments: planPaymentMethod === 'cartao_credito' ? planInstallments : 1,
-                splitMonthly: planPaymentMethod === 'cartao_credito' ? planSplitMonthly : false
+                installments: !useSplits && planPaymentMethod === 'cartao_credito' ? planInstallments : 1,
+                splitMonthly: !useSplits && planPaymentMethod === 'cartao_credito' ? planSplitMonthly : false,
+                paymentSplits: useSplits ? validSplits : undefined
             });
 
             // 3. Recarregar paciente e histórico a partir do banco
@@ -470,10 +543,11 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                 effectiveStatus === 'partial'
                     ? `Plano lançado! Entrada R$ ${rawPaidNow.toFixed(2)} no caixa e saldo devedor R$ ${(totalValue - rawPaidNow).toFixed(2)}.`
                     : effectiveStatus === 'paid'
-                        ? 'Plano lançado e integrado ao Financeiro!'
+                        ? (useSplits ? 'Plano lançado com múltiplas formas e integrado ao Financeiro!' : 'Plano lançado e integrado ao Financeiro!')
                         : 'Plano lançado como Pendente!'
             );
             setPlanAmountPaidNow(0);
+            setPlanUseSplitPayment(false);
             setIsPlanModalOpen(false);
         } catch (error: any) {
             console.error('Erro ao salvar plano:', error);
@@ -491,7 +565,12 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
         const remainingDebt = Math.max(0, Number((total - alreadyPaid).toFixed(2)));
         setAbateModalPlan(planRow);
         setAbateAmount(remainingDebt);
-        setAbateMethod(planRow.payment_method || 'pix');
+        setAbateMethod(planRow.payment_method === 'misto' ? 'pix' : (planRow.payment_method || 'pix'));
+        setAbateUseSplitPayment(false);
+        setAbatePaymentSplits([
+            { paymentMethod: 'dinheiro', amount: 0 },
+            { paymentMethod: 'pix', amount: 0 }
+        ]);
         setAbateDate(getLocalTodayIso());
         setAbateNotes('');
     };
@@ -504,8 +583,20 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
             ? Number(abateModalPlan.amount_paid)
             : (abateModalPlan.payment_status === 'paid' ? total : 0);
         const currentDebt = Math.max(0, Number((total - alreadyPaid).toFixed(2)));
-        const payNow = Number(abateAmount || 0);
 
+        const validAbateSplits = abateUseSplitPayment
+            ? abatePaymentSplits
+                .filter(s => Number(s.amount || 0) > 0)
+                .map(s => ({ paymentMethod: s.paymentMethod || 'pix', amount: Number(Number(s.amount).toFixed(2)) }))
+            : [];
+        const payNow = abateUseSplitPayment
+            ? Number(validAbateSplits.reduce((acc, s) => acc + s.amount, 0).toFixed(2))
+            : Number(abateAmount || 0);
+
+        if (abateUseSplitPayment && validAbateSplits.length < 2) {
+            toast.error('Informe pelo menos 2 formas de pagamento com valores maiores que R$ 0,00.');
+            return;
+        }
         if (payNow <= 0) {
             toast.error('Informe um valor maior que R$ 0,00 para abater.');
             return;
@@ -521,36 +612,46 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
             const newRemainingDebt = Math.max(0, Number((total - newAmountPaid).toFixed(2)));
             const nextStatus: 'paid' | 'partial' = newRemainingDebt <= 0.009 ? 'paid' : 'partial';
             const existingHistory = Array.isArray(abateModalPlan.payment_history) ? abateModalPlan.payment_history : [];
-            const nextHistory = [
-                ...existingHistory,
-                {
+            const newEntries = abateUseSplitPayment
+                ? validAbateSplits.map((s, idx) => ({
+                    id: `abate-${Date.now()}-${idx}`,
+                    date: abateDate || getLocalTodayIso(),
+                    amount: s.amount,
+                    paymentMethod: s.paymentMethod,
+                    notes: abateNotes.trim() || (nextStatus === 'paid' ? 'Quitação combinada' : 'Abatimento combinado')
+                }))
+                : [{
                     id: `abate-${Date.now()}`,
                     date: abateDate || getLocalTodayIso(),
                     amount: payNow,
                     paymentMethod: abateMethod,
                     notes: abateNotes.trim() || (nextStatus === 'paid' ? 'Quitação do saldo devedor' : 'Abatimento parcial')
-                }
-            ];
+                }];
+            const nextHistory = [...existingHistory, ...newEntries];
+            const distinctMethods = Array.from(new Set(nextHistory.map((h: any) => h.paymentMethod).filter(Boolean)));
+            const nextMethod = distinctMethods.length > 1 ? 'misto' : (abateUseSplitPayment ? 'misto' : abateMethod);
 
             await patientPlansApi.update(abateModalPlan.id, {
                 amountPaid: newAmountPaid,
                 paymentHistory: nextHistory,
                 paymentStatus: nextStatus,
                 paymentDate: abateDate || getLocalTodayIso(),
-                paymentMethod: abateMethod
+                paymentMethod: nextMethod
             });
 
             const profObj = professionals.find(p => p.id === abateModalPlan.professional_id);
-            await revenuesApi.addPlanPaymentRevenue({
-                planId: abateModalPlan.id,
-                patientId: patient.id,
-                unitId: patient.unitId,
-                professionalId: abateModalPlan.professional_id || null,
-                amount: payNow,
-                date: abateDate || getLocalTodayIso(),
-                description: `Abatimento (${nextStatus === 'paid' ? 'Quitação' : 'Parcial'}): ${abateModalPlan.name} - Paciente: ${patient.name}${profObj ? ` (Prof. ${profObj.name})` : ''}`,
-                paymentMethod: abateMethod
-            });
+            for (const entry of newEntries) {
+                await revenuesApi.addPlanPaymentRevenue({
+                    planId: abateModalPlan.id,
+                    patientId: patient.id,
+                    unitId: patient.unitId,
+                    professionalId: abateModalPlan.professional_id || null,
+                    amount: entry.amount,
+                    date: abateDate || getLocalTodayIso(),
+                    description: `Abatimento (${nextStatus === 'paid' ? 'Quitação' : 'Parcial'} - ${String(entry.paymentMethod).toUpperCase()}): ${abateModalPlan.name} - Paciente: ${patient.name}${profObj ? ` (Prof. ${profObj.name})` : ''}`,
+                    paymentMethod: entry.paymentMethod
+                });
+            }
 
             const [updatedPatient, refreshedPlans] = await Promise.all([
                 patientsApi.getById(patient.id),
@@ -608,6 +709,10 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
         if (!editingPlan) return;
         if (!editPlanName.trim()) {
             toast.error('Informe o nome do pacote');
+            return;
+        }
+        if (!editPlanProfessionalId) {
+            toast.error('Selecione o profissional responsável pelo plano.');
             return;
         }
 
@@ -2229,7 +2334,15 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                         </div>
                                     </div>
 
-                                    {/* Grid dos 4 Pilares do Plano Atual */}
+                                    {/* Grid dos 4 Pilares do Plano Atual (exibido apenas quando há plano vinculado) */}
+                                    {!patient.plan ? (
+                                        <div className="p-6 bg-slate-50/70 rounded-xl border border-dashed border-slate-200 text-center space-y-1">
+                                            <p className="text-sm font-bold text-slate-700">Nenhum plano vinculado no momento</p>
+                                            <p className="text-xs text-slate-500">
+                                                Clique em <strong>Lançar Novo Plano</strong> acima para vincular um pacote ou registrar atendimento avulso.
+                                            </p>
+                                        </div>
+                                    ) : (
                                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                                         {/* 1. Plano */}
                                         <div className="bg-slate-50/80 p-4 rounded-xl border border-slate-100">
@@ -2394,11 +2507,17 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                                             </>
                                                         )}
                                                     </button>
-                                                    {patient.plan?.paymentMethod && (
-                                                        <span className="text-[10px] font-semibold text-slate-500 uppercase">
-                                                            {patient.plan.paymentMethod}
-                                                        </span>
-                                                    )}
+                                                    {patient.plan?.paymentMethod && (() => {
+                                                        const pm = formatPaymentMethodSummary(patient.plan.paymentMethod, patient.plan.paymentHistory);
+                                                        return (
+                                                            <span
+                                                                className="text-[10px] font-semibold text-slate-500 uppercase"
+                                                                title={pm.title}
+                                                            >
+                                                                {pm.label}
+                                                            </span>
+                                                        );
+                                                    })()}
                                                 </div>
                                                 {patient.plan?.paymentStatus !== 'paid' && Number(patient.plan?.totalPaid || 0) > 0 && (() => {
                                                     const tot = Number(patient.plan?.totalPaid || 0);
@@ -2469,6 +2588,7 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                             );
                                         })()}
                                     </div>
+                                    )}
                                 </div>
 
                                 {/* Histórico Completo de Planos / Pacotes */}
@@ -2594,11 +2714,17 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                                                         </span>
                                                                     );
                                                                 })()}
-                                                                {p.payment_method && (
-                                                                    <span className="text-[10px] text-slate-400 block uppercase font-mono mt-0.5">
-                                                                        {p.payment_method}
-                                                                    </span>
-                                                                )}
+                                                                {p.payment_method && (() => {
+                                                                    const pm = formatPaymentMethodSummary(p.payment_method, p.payment_history);
+                                                                    return (
+                                                                        <span
+                                                                            className="text-[10px] text-slate-400 block uppercase font-mono mt-0.5"
+                                                                            title={pm.title}
+                                                                        >
+                                                                            {pm.label}
+                                                                        </span>
+                                                                    );
+                                                                })()}
                                                             </td>
                                                             <td className="py-3 px-3 text-center text-slate-600 whitespace-nowrap">
                                                                 {p.expires_at ? new Date(p.expires_at + 'T00:00:00').toLocaleDateString('pt-BR') : '-'}
@@ -3341,7 +3467,7 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                         unitId={patient.unitId}
                                         allowCustomOption
                                         customOptionLabel="Plano Personalizado / Outro"
-                                        placeholder="Buscar por nome, especialidade ou valor (ex.: 190, natacao 190)..."
+                                        placeholder="Buscar por nome, especialidade ou valor..."
                                         onSelect={(templateId) => handleSelectTemplate(templateId)}
                                     />
                                 </div>
@@ -3647,14 +3773,15 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                 </div>
                                 <div>
                                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wide mb-1.5">
-                                        Profissional Responsável
+                                        Profissional Responsável *
                                     </label>
                                     <select
+                                        required
                                         value={planProfessionalId}
                                         onChange={(e) => setPlanProfessionalId(e.target.value)}
                                         className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                     >
-                                        <option value="">Opcional...</option>
+                                        <option value="">Selecione o profissional...</option>
                                         {professionals.map(prof => (
                                             <option key={prof.id} value={prof.id}>
                                                 {prof.name}
@@ -3667,23 +3794,56 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                             {/* Linha 4: 3 colunas — Forma, Status, Data Pagto (retroativa) */}
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                                 <div>
-                                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wide mb-1.5">
-                                        Forma Pagamento
-                                    </label>
-                                    <select
-                                        value={planPaymentMethod}
-                                        onChange={(e) => setPlanPaymentMethod(e.target.value)}
-                                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
-                                    >
-                                        <option value="pix">PIX</option>
-                                        <option value="boleto">Boleto</option>
-                                        <option value="cartao_credito">Cartão de Crédito</option>
-                                        <option value="cartao_debito">Cartão de Débito</option>
-                                        <option value="dinheiro">Dinheiro</option>
-                                        <option value="ted">Transferência / TED</option>
-                                        <option value="convenio">Convênio</option>
-                                        <option value="cheque">Cheque</option>
-                                    </select>
+                                    <div className="flex items-center justify-between gap-1 mb-1.5">
+                                        <label className="block text-xs font-bold text-slate-700 uppercase tracking-wide">
+                                            Forma Pagamento
+                                        </label>
+                                        {planPaymentStatus !== 'pending' && (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const next = !planUseSplitPayment;
+                                                    setPlanUseSplitPayment(next);
+                                                    if (next) {
+                                                        const targetTotal = planPaymentStatus === 'partial' && planAmountPaidNow > 0
+                                                            ? planAmountPaidNow
+                                                            : Number(planTotalPaid || 0);
+                                                        setPlanPaymentSplits([
+                                                            { paymentMethod: planPaymentMethod || 'dinheiro', amount: 0 },
+                                                            { paymentMethod: planPaymentMethod === 'pix' ? 'dinheiro' : 'pix', amount: targetTotal }
+                                                        ]);
+                                                    }
+                                                }}
+                                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md border transition-colors cursor-pointer ${
+                                                    planUseSplitPayment
+                                                        ? 'bg-blue-600 text-white border-blue-600'
+                                                        : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                                                }`}
+                                            >
+                                                {planUseSplitPayment ? 'Usar 1 forma' : '+ Dividir forma'}
+                                            </button>
+                                        )}
+                                    </div>
+                                    {planUseSplitPayment && planPaymentStatus !== 'pending' ? (
+                                        <div className="w-full px-3 py-2 bg-blue-50/70 border border-blue-200 rounded-xl text-xs font-bold text-blue-800">
+                                            Múltiplas formas ({planPaymentSplits.length})
+                                        </div>
+                                    ) : (
+                                        <select
+                                            value={planPaymentMethod}
+                                            onChange={(e) => setPlanPaymentMethod(e.target.value)}
+                                            className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                        >
+                                            <option value="pix">PIX</option>
+                                            <option value="boleto">Boleto</option>
+                                            <option value="cartao_credito">Cartão de Crédito</option>
+                                            <option value="cartao_debito">Cartão de Débito</option>
+                                            <option value="dinheiro">Dinheiro</option>
+                                            <option value="ted">Transferência / TED</option>
+                                            <option value="convenio">Convênio</option>
+                                            <option value="cheque">Cheque</option>
+                                        </select>
+                                    )}
                                 </div>
 
                                 <div>
@@ -3722,7 +3882,103 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                 </div>
                             </div>
 
-                            {planPaymentStatus === 'partial' && (
+                            {planUseSplitPayment && planPaymentStatus !== 'pending' && (() => {
+                                const splitsTotal = Number(planPaymentSplits.reduce((acc, s) => acc + Number(s.amount || 0), 0).toFixed(2));
+                                const totalPlan = Number(planTotalPaid || 0);
+                                const diff = Number((totalPlan - splitsTotal).toFixed(2));
+                                return (
+                                    <div className="bg-blue-50/60 border border-blue-200 rounded-xl p-3.5 space-y-2.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="text-[11px] font-bold text-blue-900 uppercase tracking-wide">
+                                                Pagamento Combinado (Múltiplas Formas)
+                                            </span>
+                                            <button
+                                                type="button"
+                                                onClick={() => setPlanPaymentSplits(prev => [...prev, { paymentMethod: 'pix', amount: Math.max(0, diff) }])}
+                                                className="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-bold rounded-lg cursor-pointer"
+                                            >
+                                                + Adicionar forma
+                                            </button>
+                                        </div>
+
+                                        <div className="space-y-2">
+                                            {planPaymentSplits.map((split, idx) => (
+                                                <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                                                    <select
+                                                        value={split.paymentMethod}
+                                                        onChange={(e) => {
+                                                            const next = planPaymentSplits.map((item, i) => i === idx ? { ...item, paymentMethod: e.target.value } : item);
+                                                            setPlanPaymentSplits(next);
+                                                        }}
+                                                        className="col-span-6 px-3 py-2 bg-white border border-blue-200 rounded-lg text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                                    >
+                                                        <option value="dinheiro">Dinheiro</option>
+                                                        <option value="pix">PIX</option>
+                                                        <option value="cartao_credito">Cartão de Crédito</option>
+                                                        <option value="cartao_debito">Cartão de Débito</option>
+                                                        <option value="boleto">Boleto</option>
+                                                        <option value="ted">Transferência / TED</option>
+                                                        <option value="convenio">Convênio</option>
+                                                        <option value="cheque">Cheque</option>
+                                                    </select>
+                                                    <input
+                                                        type="number"
+                                                        min={0}
+                                                        step="0.01"
+                                                        placeholder="0,00"
+                                                        value={split.amount === 0 ? '' : String(split.amount)}
+                                                        onChange={(e) => {
+                                                            const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value));
+                                                            const next = planPaymentSplits.map((item, i) => i === idx ? { ...item, amount: val } : item);
+                                                            // Se há exatamente 2 linhas e editou a 1ª em pagamento integral, completa a 2ª automaticamente
+                                                            if (idx === 0 && next.length === 2 && planPaymentStatus === 'paid' && totalPlan > 0) {
+                                                                next[1] = { ...next[1], amount: Math.max(0, Number((totalPlan - val).toFixed(2))) };
+                                                            }
+                                                            setPlanPaymentSplits(next);
+                                                        }}
+                                                        className="col-span-5 px-3 py-2 bg-white border border-blue-200 rounded-lg text-xs font-mono font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        disabled={planPaymentSplits.length <= 2}
+                                                        onClick={() => setPlanPaymentSplits(prev => prev.filter((_, i) => i !== idx))}
+                                                        className="col-span-1 p-1.5 text-red-500 hover:bg-red-50 rounded-lg flex justify-center disabled:opacity-30 cursor-pointer"
+                                                        title="Remover forma"
+                                                    >
+                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                    </button>
+                                                </div>
+                                            ))}
+                                        </div>
+
+                                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-blue-200/70 text-[11px]">
+                                            <span className="font-semibold text-slate-700">
+                                                Soma paga agora:{' '}
+                                                <strong className="font-mono text-emerald-700">
+                                                    R$ {splitsTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                </strong>
+                                            </span>
+                                            {planPaymentStatus === 'paid' ? (
+                                                Math.abs(diff) <= 0.01 ? (
+                                                    <span className="font-bold text-emerald-700">Total conferido</span>
+                                                ) : (
+                                                    <span className="font-bold text-amber-700">
+                                                        {diff > 0
+                                                            ? `Faltam R$ ${diff.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                                                            : `Excede R$ ${Math.abs(diff).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`}
+                                                    </span>
+                                                )
+                                            ) : (
+                                                <span className="font-bold text-red-600">
+                                                    Saldo Devedor: R$ {Math.max(0, diff).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                </span>
+                                            )}
+                                        </div>
+                                    </div>
+                                );
+                            })()}
+
+                            {!planUseSplitPayment && planPaymentStatus === 'partial' && (
                                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center bg-amber-50/80 p-3.5 rounded-xl border border-amber-200">
                                     <div>
                                         <label className="block text-[11px] font-bold text-amber-900 uppercase tracking-wide mb-1">
@@ -3870,7 +4126,7 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                         specialties={specialties}
                                         unitId={patient.unitId}
                                         resetAfterSelect
-                                        placeholder="Buscar por nome ou valor (ex.: 190, pilates 320)..."
+                                        placeholder="Buscar por nome ou valor..."
                                         onSelect={(_id, tmpl) => {
                                             if (!tmpl) return;
                                             setEditPlanName(tmpl.name);
@@ -4194,14 +4450,15 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                 </div>
                                 <div>
                                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wide mb-1.5">
-                                        Profissional Responsável
+                                        Profissional Responsável *
                                     </label>
                                     <select
+                                        required
                                         value={editPlanProfessionalId}
                                         onChange={(e) => setEditPlanProfessionalId(e.target.value)}
                                         className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                     >
-                                        <option value="">Opcional...</option>
+                                        <option value="">Selecione o profissional...</option>
                                         {professionals.map(prof => (
                                             <option key={prof.id} value={prof.id}>
                                                 {prof.name}
@@ -4419,46 +4676,134 @@ export const PatientDetailView: React.FC<PatientDetailViewProps> = ({
                                     </div>
                                 )}
 
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                    <div>
-                                        <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                                            Valor a Abater Agora (R$) *
-                                        </label>
-                                        <input
-                                            type="number"
-                                            min={0.01}
-                                            max={debt}
-                                            step="0.01"
-                                            required
-                                            value={abateAmount === 0 ? '' : String(abateAmount)}
-                                            onChange={(e) => setAbateAmount(e.target.value === '' ? 0 : Math.max(0, Number(e.target.value)))}
-                                            className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm font-mono font-bold text-slate-900 outline-none focus:ring-2 focus:ring-emerald-500"
-                                        />
-                                        <span className="text-[10px] font-semibold block mt-1 text-slate-500">
-                                            {afterAbate <= 0.009
-                                                ? 'Quita 100% do saldo devedor.'
-                                                : `Restará R$ ${afterAbate.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} em aberto.`}
-                                        </span>
-                                    </div>
-                                    <div>
-                                        <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                                            Forma de Pagamento
-                                        </label>
-                                        <select
-                                            value={abateMethod}
-                                            onChange={(e) => setAbateMethod(e.target.value)}
-                                            className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                                <div className="space-y-3">
+                                    <div className="flex items-center justify-between">
+                                        <span className="text-[11px] font-bold text-slate-700 uppercase">Pagamento</span>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const next = !abateUseSplitPayment;
+                                                setAbateUseSplitPayment(next);
+                                                if (next) {
+                                                    setAbatePaymentSplits([
+                                                        { paymentMethod: 'dinheiro', amount: 0 },
+                                                        { paymentMethod: 'pix', amount: debt }
+                                                    ]);
+                                                }
+                                            }}
+                                            className={`text-[10px] font-bold px-2 py-0.5 rounded-md border transition-colors cursor-pointer ${
+                                                abateUseSplitPayment
+                                                    ? 'bg-blue-600 text-white border-blue-600'
+                                                    : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                                            }`}
                                         >
-                                            <option value="pix">PIX</option>
-                                            <option value="boleto">Boleto</option>
-                                            <option value="cartao_credito">Cartão de Crédito</option>
-                                            <option value="cartao_debito">Cartão de Débito</option>
-                                            <option value="dinheiro">Dinheiro</option>
-                                            <option value="ted">Transferência / TED</option>
-                                            <option value="convenio">Convênio</option>
-                                            <option value="cheque">Cheque</option>
-                                        </select>
+                                            {abateUseSplitPayment ? 'Usar 1 forma' : '+ Dividir forma'}
+                                        </button>
                                     </div>
+
+                                    {abateUseSplitPayment ? (
+                                        <div className="bg-blue-50/60 border border-blue-200 rounded-xl p-3 space-y-2">
+                                            {abatePaymentSplits.map((split, idx) => (
+                                                <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                                                    <select
+                                                        value={split.paymentMethod}
+                                                        onChange={(e) => setAbatePaymentSplits(prev => prev.map((it, i) => i === idx ? { ...it, paymentMethod: e.target.value } : it))}
+                                                        className="col-span-6 px-2.5 py-1.5 bg-white border border-blue-200 rounded-lg text-xs font-semibold text-slate-900"
+                                                    >
+                                                        <option value="dinheiro">Dinheiro</option>
+                                                        <option value="pix">PIX</option>
+                                                        <option value="cartao_credito">Cartão de Crédito</option>
+                                                        <option value="cartao_debito">Cartão de Débito</option>
+                                                        <option value="boleto">Boleto</option>
+                                                        <option value="ted">Transferência / TED</option>
+                                                        <option value="convenio">Convênio</option>
+                                                        <option value="cheque">Cheque</option>
+                                                    </select>
+                                                    <input
+                                                        type="number"
+                                                        min={0}
+                                                        step="0.01"
+                                                        placeholder="0,00"
+                                                        value={split.amount === 0 ? '' : String(split.amount)}
+                                                        onChange={(e) => {
+                                                            const val = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value));
+                                                            setAbatePaymentSplits(prev => {
+                                                                const next = prev.map((it, i) => i === idx ? { ...it, amount: val } : it);
+                                                                if (idx === 0 && next.length === 2) {
+                                                                    next[1] = { ...next[1], amount: Math.max(0, Number((debt - val).toFixed(2))) };
+                                                                }
+                                                                return next;
+                                                            });
+                                                        }}
+                                                        className="col-span-5 px-2.5 py-1.5 bg-white border border-blue-200 rounded-lg text-xs font-mono font-bold text-slate-900"
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        disabled={abatePaymentSplits.length <= 2}
+                                                        onClick={() => setAbatePaymentSplits(prev => prev.filter((_, i) => i !== idx))}
+                                                        className="col-span-1 p-1 text-red-500 hover:bg-red-50 rounded disabled:opacity-30 cursor-pointer flex justify-center"
+                                                    >
+                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                    </button>
+                                                </div>
+                                            ))}
+                                            <div className="flex items-center justify-between pt-1.5 border-t border-blue-200/70 text-[11px]">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setAbatePaymentSplits(prev => [...prev, { paymentMethod: 'pix', amount: 0 }])}
+                                                    className="text-blue-700 font-bold hover:underline cursor-pointer"
+                                                >
+                                                    + Adicionar forma
+                                                </button>
+                                                <span className="font-mono font-bold text-emerald-700">
+                                                    Total: R$ {abatePaymentSplits.reduce((s, it) => s + Number(it.amount || 0), 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                                                    Valor a Abater Agora (R$) *
+                                                </label>
+                                                <input
+                                                    type="number"
+                                                    min={0.01}
+                                                    max={debt}
+                                                    step="0.01"
+                                                    required
+                                                    placeholder="0,00"
+                                                    value={abateAmount === 0 ? '' : String(abateAmount)}
+                                                    onChange={(e) => setAbateAmount(e.target.value === '' ? 0 : Math.max(0, Number(e.target.value)))}
+                                                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm font-mono font-bold text-slate-900 outline-none focus:ring-2 focus:ring-emerald-500"
+                                                />
+                                                <span className="text-[10px] font-semibold block mt-1 text-slate-500">
+                                                    {afterAbate <= 0.009
+                                                        ? 'Quita 100% do saldo devedor.'
+                                                        : `Restará R$ ${afterAbate.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} em aberto.`}
+                                                </span>
+                                            </div>
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                                                    Forma de Pagamento
+                                                </label>
+                                                <select
+                                                    value={abateMethod}
+                                                    onChange={(e) => setAbateMethod(e.target.value)}
+                                                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                                                >
+                                                    <option value="pix">PIX</option>
+                                                    <option value="boleto">Boleto</option>
+                                                    <option value="cartao_credito">Cartão de Crédito</option>
+                                                    <option value="cartao_debito">Cartão de Débito</option>
+                                                    <option value="dinheiro">Dinheiro</option>
+                                                    <option value="ted">Transferência / TED</option>
+                                                    <option value="convenio">Convênio</option>
+                                                    <option value="cheque">Cheque</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                    )}
                                 </div>
 
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

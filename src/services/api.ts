@@ -261,6 +261,7 @@ export const professionalsApi = {
         return profResult.data.map(prof => ({
             id: prof.id,
             name: prof.name,
+            email: prof.email || undefined,
             crf: prof.crf,
             specialty: prof.specialty,
             hourlyRate: Number(prof.hourly_rate || 0),
@@ -287,6 +288,7 @@ export const professionalsApi = {
             .from('professionals')
             .insert({
                 name: professional.name,
+                email: professional.email || null,
                 crf: professional.crf,
                 specialty: professional.specialty,
                 hourly_rate: professional.hourlyRate,
@@ -344,6 +346,7 @@ export const professionalsApi = {
     async update(id: string, updates: Partial<Professional>): Promise<Professional> {
         const updateData: any = {};
         if (updates.name !== undefined) updateData.name = updates.name;
+        if (updates.email !== undefined) updateData.email = updates.email || null;
         if (updates.crf !== undefined) updateData.crf = updates.crf;
         if (updates.specialty !== undefined) updateData.specialty = updates.specialty;
         if (updates.hourlyRate !== undefined) updateData.hourly_rate = updates.hourlyRate;

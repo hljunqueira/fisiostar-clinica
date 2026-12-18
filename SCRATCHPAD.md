@@ -1,6 +1,12 @@
 # Scratchpad & Histórico de Sessões
 
 ## Tarefa Atual
+- [x] Múltiplas Formas de Pagamento Combinadas (Misto) no Lançamento de Plano e Abatimento (17/12/2026):
+  - **Fluxo de Caixa (`src/services/financial-api.ts`)**: `revenuesApi.syncPlanRevenue` agora aceita `paymentSplits` e gera 1 linha de receita por forma de pagamento com taxa/líquido individuais.
+  - **UI (`components/PatientDetailView.tsx`, `components/Financial.tsx`)**: botão **`+ Dividir forma`** nos modais **Lançar Plano** e **Abater Saldo Devedor** (2 ou mais formas, auto-completar restante na 2ª linha, compatível com pagamento integral e parcial, salvando `payment_method = 'misto'`, detalhamento completo em `payment_history` e exibição `MISTO (DINHEIRO + PIX)`).
+  - Aba **Pacotes Pagos no Mês** em `Financial.tsx` atualizada para incluir pagamentos `partial` (pelo `amount_paid` efetivamente recebido, com badge `Parcial / R$ total`), suportar opção `Misto` e exibir o detalhamento `Dinheiro R$ X + PIX R$ Y` na linha.
+  - Limpos placeholders com exemplos verbosos em `PlanTemplateCombobox`, `ProcedureCombobox`, `PatientDetailView`, `Financial`, `AppointmentModal` e `Patients`.
+
 - [x] Pagamento Parcial / Saldo Devedor + Abatimento em Planos e Exclusão de Série Futura de Agendamentos (16/12/2026):
   - **Banco (`mdr-vps` — `supabase/add_partial_payments_to_patient_plans.sql`)**: adicionadas colunas `amount_paid` e `payment_history` (JSONB) em `public.patient_plans` com backfill dos 703 planos existentes.
   - **Pagamento Parcial & Abatimento (`PatientDetailView.tsx`, `src/services/api.ts`, `src/services/financial-api.ts`)**:

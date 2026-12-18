@@ -14,8 +14,8 @@ import {
     Cake,
     MessageCircle
 } from 'lucide-react';
-import { UnitId, Patient, Session, Announcement } from '../types';
-import { patientsApi, sessionsApi } from '../src/services/api';
+import { UnitId, Patient, Session, Announcement, Professional } from '../types';
+import { patientsApi, sessionsApi, professionalsApi } from '../src/services/api';
 import { getPlanRenewalStatus, getLocalTodayIso, addDaysToIso } from '../src/utils/planCalculations';
 
 interface SecretaryDashboardProps {
@@ -27,19 +27,28 @@ const SecretaryDashboard: React.FC<SecretaryDashboardProps> = ({ currentUnit, an
     const navigate = useNavigate();
     const [patients, setPatients] = useState<Patient[]>([]);
     const [sessions, setSessions] = useState<Session[]>([]);
+    const [professionals, setProfessionals] = useState<Professional[]>([]);
     const [loading, setLoading] = useState(true);
     const [birthdayFilter, setBirthdayFilter] = useState<'today' | 'week'>('today');
+
+    const today = getLocalTodayIso();
 
     useEffect(() => {
         async function loadData() {
             try {
                 setLoading(true);
-                const [patientsData, sessionsData] = await Promise.all([
-                    patientsApi.getAll(currentUnit === 'ALL' ? undefined : currentUnit),
-                    sessionsApi.getAll(currentUnit === 'ALL' ? {} : { unitId: currentUnit })
+                const [patientsData, sessionsData, profsData] = await Promise.all([
+                    patientsApi.getLightList(),
+                    sessionsApi.getAll({
+                        startDate: today,
+                        endDate: today,
+                        ...(currentUnit === 'ALL' ? {} : { unitId: currentUnit })
+                    }),
+                    professionalsApi.getAll()
                 ]);
                 setPatients(patientsData);
                 setSessions(sessionsData);
+                setProfessionals(profsData);
             } catch (error) {
                 console.error('Error loading data:', error);
             } finally {
@@ -47,10 +56,14 @@ const SecretaryDashboard: React.FC<SecretaryDashboardProps> = ({ currentUnit, an
             }
         }
         loadData();
-    }, [currentUnit]);
+    }, [currentUnit, today]);
+
+    const patientsById = new Map<string, Patient>();
+    patients.forEach(p => patientsById.set(p.id, p));
+    const professionalsById = new Map<string, Professional>();
+    professionals.forEach(pr => professionalsById.set(pr.id, pr));
 
     // Today's sessions (desconsidera canceladas, bloqueios de horário e deduplica por ID)
-    const today = getLocalTodayIso();
     const sessionMap = new Map<string, Session>();
     sessions.forEach(s => {
         if (
@@ -176,7 +189,7 @@ const SecretaryDashboard: React.FC<SecretaryDashboardProps> = ({ currentUnit, an
                 <QuickStatCard
                     title="Pacientes Ativos"
                     value={activePatients.length.toString()}
-                    subtitle="Com planos vigentes"
+                    subtitle="Cadastros ativos"
                     icon={<Users className="h-5 w-5 text-purple-600" />}
                     color="purple"
                 />
@@ -237,34 +250,49 @@ const SecretaryDashboard: React.FC<SecretaryDashboardProps> = ({ currentUnit, an
                                 </div>
                             ) : (
                                 todaySessions.map(session => {
-                                    const patient = patients.find(p => p.id === session.patientId);
-                                    const isPast = session.time < currentTime;
+                                    const patient = patientsById.get(session.patientId);
+                                    const prof = professionalsById.get(session.professionalId);
+                                    const timeHHMM = (session.time || '').substring(0, 5);
+                                    const isPast = timeHHMM < currentTime;
 
                                     return (
                                         <div
                                             key={session.id}
-                                            className={`p-4 rounded-lg border transition-all ${session.status === 'Realizada' ? 'bg-green-50 border-green-200' :
+                                            onClick={() => patient ? navigate(`/pacientes?patientId=${patient.id}`) : navigate('/agenda')}
+                                            className={`p-4 rounded-lg border transition-all cursor-pointer hover:shadow-xs ${session.status === 'Realizada' ? 'bg-green-50 border-green-200' :
                                                 session.status === 'Confirmada' ? 'bg-blue-50 border-blue-200' :
                                                     session.status === 'Falta' ? 'bg-red-50 border-red-200' :
-                                                        isPast ? 'bg-gray-50 border-gray-200 opacity-60' :
-                                                            'bg-white border-gray-200'
+                                                        isPast ? 'bg-gray-50 border-gray-200 opacity-75' :
+                                                            'bg-white border-gray-200 hover:border-blue-200'
                                                 }`}
                                         >
-                                            <div className="flex items-center justify-between">
-                                                <div className="flex items-center gap-3">
-                                                    <div className="text-center min-w-[60px]">
-                                                        <p className="text-lg font-bold text-gray-900">{(session.time || '').substring(0, 5)}</p>
-                                                        <p className="text-xs text-gray-500">{session.type}</p>
+                                            <div className="flex items-center justify-between gap-2">
+                                                <div className="flex items-center gap-3 min-w-0">
+                                                    <div className="text-center min-w-[60px] shrink-0">
+                                                        <p className="text-lg font-bold text-gray-900">{timeHHMM}</p>
+                                                        <p className="text-xs text-gray-500 truncate max-w-[76px]">{session.type}</p>
                                                     </div>
-                                                    <div className="border-l border-gray-200 pl-3">
-                                                        <p className="font-medium text-gray-900">{patient?.name || 'Paciente não encontrado'}</p>
-                                                        <p className="text-sm text-gray-600 flex items-center gap-2">
-                                                            <Phone className="h-3 w-3" />
-                                                            {patient?.phone || '-'}
-                                                        </p>
+                                                    <div className="border-l border-gray-200 pl-3 min-w-0">
+                                                        <p className="font-medium text-gray-900 truncate">{patient?.name || 'Paciente não encontrado'}</p>
+                                                        <div className="text-xs text-gray-600 flex items-center gap-2 flex-wrap mt-0.5">
+                                                            <span className="flex items-center gap-1">
+                                                                <Phone className="h-3 w-3 shrink-0" />
+                                                                {patient?.phone || '-'}
+                                                            </span>
+                                                            {prof && (
+                                                                <span className="inline-flex items-center gap-1 text-gray-500">
+                                                                    <span>•</span>
+                                                                    <span
+                                                                        className="w-2 h-2 rounded-full shrink-0"
+                                                                        style={{ backgroundColor: prof.color || '#3B82F6' }}
+                                                                    />
+                                                                    <span className="truncate">{prof.name}</span>
+                                                                </span>
+                                                            )}
+                                                        </div>
                                                     </div>
                                                 </div>
-                                                <div>
+                                                <div className="shrink-0">
                                                     <StatusBadge status={session.status} />
                                                 </div>
                                             </div>
@@ -423,14 +451,24 @@ const SecretaryDashboard: React.FC<SecretaryDashboardProps> = ({ currentUnit, an
                                 <p className="text-sm text-gray-400 text-center py-4">Nenhuma sessão próxima</p>
                             ) : (
                                 upcomingSessions.map(session => {
-                                    const patient = patients.find(p => p.id === session.patientId);
+                                    const patient = patientsById.get(session.patientId);
+                                    const prof = professionalsById.get(session.professionalId);
                                     return (
-                                        <div key={session.id} className="flex items-start gap-3 text-sm p-2 rounded hover:bg-gray-50">
-                                            <div className="w-2 h-2 mt-1.5 rounded-full bg-blue-500 flex-shrink-0" />
-                                            <div>
+                                        <div
+                                            key={session.id}
+                                            onClick={() => patient ? navigate(`/pacientes?patientId=${patient.id}`) : navigate('/agenda')}
+                                            className="flex items-start gap-3 text-sm p-2 rounded hover:bg-gray-50 cursor-pointer transition-colors"
+                                        >
+                                            <div
+                                                className="w-2.5 h-2.5 mt-1.5 rounded-full flex-shrink-0"
+                                                style={{ backgroundColor: prof?.color || '#3B82F6' }}
+                                            />
+                                            <div className="min-w-0">
                                                 <p className="font-medium text-gray-900">{(session.time || '').substring(0, 5)}</p>
-                                                <p className="text-gray-600">{patient?.name}</p>
-                                                <p className="text-gray-500 text-xs">{session.type}</p>
+                                                <p className="text-gray-700 font-medium truncate">{patient?.name || 'Paciente não encontrado'}</p>
+                                                <p className="text-gray-500 text-xs truncate">
+                                                    {session.type}{prof ? ` • ${prof.name}` : ''}
+                                                </p>
                                             </div>
                                         </div>
                                     );

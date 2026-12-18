@@ -667,7 +667,7 @@ const CreatePatientModal = ({ onClose, onSave, currentUnit, planTemplates, initi
                                     value={selectedPlanId === 'avulso' ? 'custom' : selectedPlanId}
                                     allowCustomOption
                                     customOptionLabel="✨ Atendimento Avulso / Particular"
-                                    placeholder="Buscar plano por nome ou valor (ex.: 190, pilates)..."
+                                    placeholder="Buscar plano por nome ou valor..."
                                     onSelect={(id) => setSelectedPlanId(id === 'custom' ? 'avulso' : id)}
                                 />
                                 <p className="text-xs text-gray-500 mt-2">
@@ -854,9 +854,23 @@ const Patients = ({ currentUnit }: { currentUnit: UnitId }) => {
             }
             setIsCreateModalOpen(false);
             setEditingPatient(null);
-        } catch (error) {
+        } catch (error: any) {
             console.error('Error saving patient:', error);
-            toast.error('Erro ao salvar paciente');
+            const rawMsg = String(error?.message || error?.details || '');
+            const isDuplicateCpf = error?.code === '23505' || rawMsg.includes('patients_cpf_key');
+            if (isDuplicateCpf) {
+                const digits = (patientData.cpf || '').replace(/\D/g, '');
+                const existing = digits
+                    ? patientsList.find(p => p.id !== patientData.id && (p.cpf || '').replace(/\D/g, '') === digits)
+                    : undefined;
+                toast.error(
+                    existing
+                        ? `CPF já cadastrado no prontuário de ${existing.name}.`
+                        : 'Este CPF já está cadastrado em outro prontuário (verifique outras unidades ou o cadastro do dependente).'
+                );
+            } else {
+                toast.error(rawMsg ? `Erro ao salvar paciente: ${rawMsg}` : 'Erro ao salvar paciente');
+            }
         }
     };
 

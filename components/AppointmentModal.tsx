@@ -734,7 +734,6 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
                 type="button"
                 onClick={() => {
                   onDelete(editingSession.id);
-                  toast.success('Horário liberado com sucesso!');
                   onClose();
                 }}
                 className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
@@ -1328,7 +1327,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
                                 <PlanTemplateCombobox
                                   templates={planTemplates}
                                   resetAfterSelect
-                                  placeholder="Buscar pacote por nome ou valor (ex.: 190, pilates)..."
+                                  placeholder="Buscar pacote por nome ou valor..."
                                   onSelect={(_id, tmpl) => {
                                     if (!tmpl) return;
                                     setNewPlanName(tmpl.name);
@@ -1736,7 +1735,7 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
                   value={type}
                   onChange={setType}
                   emptyLabel="Sem procedimento definido"
-                  placeholder="Buscar procedimento (ex.: pilates, natacao, fisio, raia)..."
+                  placeholder="Buscar procedimento..."
                 />
               )}
             </div>
@@ -1949,7 +1948,6 @@ export const AppointmentModal: React.FC<AppointmentModalProps> = ({
                   type="button"
                   onClick={() => {
                     onDelete(editingSession.id);
-                    toast.success(isBlockingMode ? 'Horário liberado com sucesso!' : 'Agendamento excluído com sucesso!');
                     onClose();
                   }}
                   className={`px-3 py-2 rounded-xl font-bold text-xs transition-colors cursor-pointer flex items-center gap-1.5 ${

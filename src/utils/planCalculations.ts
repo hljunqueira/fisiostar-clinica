@@ -129,11 +129,11 @@ export function calculatePlanEndDateDetailed({
         return { endDate: null, basis: 'manual', explanation: '' };
     }
 
-    const isInProgress = rem > 0 && rem < total;
-    const sessionsToCount = isInProgress ? rem : total;
+    const isRetroactiveInProgress = rem > 0 && rem < total && cleanRef < today;
+    const sessionsToCount = isRetroactiveInProgress ? rem : total;
 
     if (weeklyFrequency === '0' || sessionsToCount <= 1) {
-        const base = isInProgress && cleanRef < today ? today : cleanRef;
+        const base = isRetroactiveInProgress ? today : cleanRef;
         const endDate = addDaysToIso(base, 0);
         return {
             endDate,
@@ -147,8 +147,8 @@ export function calculatePlanEndDateDetailed({
         return { endDate: null, basis: 'manual', explanation: '' };
     }
 
-    // Plano novo com duração explícita em meses (ex.: "PILATES 2X NA SEMANA/6 MESES" = 48 sessões)
-    if (!isInProgress) {
+    // Plano com duração explícita em meses iniciando hoje/futuro (ex.: "PILATES 2X NA SEMANA/6 MESES" = 48 sessões)
+    if (!isRetroactiveInProgress) {
         const explicitMonths = extractExplicitMonths(planName);
         if (explicitMonths && total === explicitMonths * freq * 4) {
             const endDate = addMonthsToIso(cleanRef, explicitMonths);
@@ -160,8 +160,8 @@ export function calculatePlanEndDateDetailed({
         }
     }
 
-    // Para plano em andamento com início retroativo, projeta saldo restante a partir de HOJE
-    const baseDate = isInProgress && cleanRef < today ? today : cleanRef;
+    // Para plano em andamento com início retroativo (< hoje), projeta saldo restante a partir de HOJE
+    const baseDate = isRetroactiveInProgress ? today : cleanRef;
 
     let totalDays = 0;
     if (freq === 1) {
@@ -175,12 +175,11 @@ export function calculatePlanEndDateDetailed({
 
     const endDate = addDaysToIso(baseDate, totalDays);
 
-    if (isInProgress) {
-        const fromLabel = cleanRef < today ? 'hoje' : formatIsoToBr(baseDate);
+    if (isRetroactiveInProgress) {
         return {
             endDate,
             basis: 'remaining_from_today',
-            explanation: `${sessionsToCount} aulas restantes (${freq}x/sem) a partir de ${fromLabel} → ${formatIsoToBr(endDate)}`
+            explanation: `${sessionsToCount} aulas restantes (${freq}x/sem) a partir de hoje → ${formatIsoToBr(endDate)}`
         };
     }
 

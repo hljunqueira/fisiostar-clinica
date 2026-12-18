@@ -23,7 +23,7 @@ export const ProcedureCombobox: React.FC<ProcedureComboboxProps> = ({
     options,
     value,
     onChange,
-    placeholder = 'Buscar procedimento (ex.: pilates, natacao, fisio)...',
+    placeholder = 'Buscar procedimento...',
     emptyLabel = 'Sem procedimento definido',
     defaultOption,
     compact = false,

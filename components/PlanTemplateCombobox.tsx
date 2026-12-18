@@ -127,7 +127,7 @@ export const PlanTemplateCombobox: React.FC<PlanTemplateComboboxProps> = ({
     value = '',
     onSelect,
     unitId,
-    placeholder = 'Buscar plano por nome ou valor (ex.: 190, natacao 190)...',
+    placeholder = 'Buscar plano por nome ou valor...',
     allowCustomOption = false,
     customOptionLabel = 'Plano Personalizado / Outro',
     className = '',

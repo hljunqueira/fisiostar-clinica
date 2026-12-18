@@ -15,6 +15,9 @@ export interface PaymentAuditPackage {
     verified: boolean;
     professionalId?: string | null;
     linkSource?: 'direct' | 'agenda' | 'unassigned';
+    isPartial?: boolean;
+    contractTotal?: number;
+    paymentBreakdown?: string;
     notes?: string;
 }
 

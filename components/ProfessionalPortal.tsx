@@ -134,8 +134,16 @@ const ProfessionalPortal: React.FC<ProfessionalPortalProps> = ({
                 currentProfessional = profs.find(p => p.email?.toLowerCase().trim() === emailNorm) || null;
             }
             if (!currentProfessional && systemUser?.name) {
-                const nameNorm = systemUser.name.toLowerCase().trim();
-                currentProfessional = profs.find(p => p.name.toLowerCase().trim() === nameNorm) || null;
+                const normalizeName = (str: string) =>
+                    str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+                const nameNorm = normalizeName(systemUser.name);
+                currentProfessional =
+                    profs.find(p => normalizeName(p.name) === nameNorm) ||
+                    profs.find(p => {
+                        const pNorm = normalizeName(p.name);
+                        return pNorm.length >= 3 && (nameNorm.startsWith(`${pNorm} `) || pNorm.startsWith(`${nameNorm} `));
+                    }) ||
+                    null;
             }
 
             setProfessional(currentProfessional);

@@ -597,12 +597,48 @@ export const revenuesApi = {
         isPaid: boolean;
         installments?: number;
         splitMonthly?: boolean;
+        paymentSplits?: Array<{
+            paymentMethod: string;
+            amount: number;
+            installments?: number;
+            splitMonthly?: boolean;
+        }>;
     }): Promise<void> {
         // Sempre limpa lançamentos antigos vinculados a este plano para evitar duplicação ao editar/reparcelar
         await supabase
             .from('revenues')
             .delete()
             .eq('patient_plan_id', params.planId);
+
+        const validSplits = (params.paymentSplits || []).filter(s => Number(s.amount) > 0);
+        if (validSplits.length > 0) {
+            if (!params.isPaid) return;
+            const rowsToInsert: any[] = [];
+            for (const splitItem of validSplits) {
+                const amt = Number(splitItem.amount);
+                const feePct = getPaymentFeePercentage(splitItem.paymentMethod);
+                const netAmt = Number((amt * (1 - feePct / 100)).toFixed(2));
+                rowsToInsert.push({
+                    unit_id: params.unitId || null,
+                    patient_id: params.patientId,
+                    patient_plan_id: params.planId,
+                    professional_id: params.professionalId || null,
+                    amount: amt,
+                    fee_percentage: feePct,
+                    net_amount: netAmt,
+                    date: params.date,
+                    description: `${params.description} (${splitItem.paymentMethod.toUpperCase()})`,
+                    payment_method: splitItem.paymentMethod,
+                    received: true,
+                    received_at: new Date().toISOString(),
+                    category: 'patient_plan'
+                });
+            }
+            if (rowsToInsert.length > 0) {
+                await supabase.from('revenues').insert(rowsToInsert);
+            }
+            return;
+        }
 
         if (!params.isPaid || params.amount <= 0) {
             return;

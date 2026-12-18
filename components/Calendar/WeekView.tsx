@@ -2,7 +2,7 @@
 import React, { useRef, useEffect, useState } from 'react';
 import { Session, SessionStatus, Professional, Patient, Unit, WeekDay } from '../../types';
 import { Clock, CheckCircle, AlertCircle, XCircle, User, GripVertical, Lock } from 'lucide-react';
-import { getSavedColorConfig, getColorStyles } from './CalendarColorModal';
+import { getColorStyles, resolveSessionColor } from './CalendarColorModal';
 import { calculateOverlappingLayout } from '../../src/utils/calendar-layout';
 
 interface WeekViewProps {
@@ -32,51 +32,8 @@ const getWeekDayName = (date: Date): WeekDay => {
     return days[date.getDay()];
 };
 
-// Cores estilo ZenFisio - baseadas no profissional ou status
-const SESSION_COLORS = [
-    { bg: 'bg-blue-100', border: 'border-l-blue-500', text: 'text-blue-900' },
-    { bg: 'bg-emerald-100', border: 'border-l-emerald-500', text: 'text-emerald-900' },
-    { bg: 'bg-amber-100', border: 'border-l-amber-500', text: 'text-amber-900' },
-    { bg: 'bg-pink-100', border: 'border-l-pink-500', text: 'text-pink-900' },
-    { bg: 'bg-purple-100', border: 'border-l-purple-500', text: 'text-purple-900' },
-    { bg: 'bg-cyan-100', border: 'border-l-cyan-500', text: 'text-cyan-900' },
-    { bg: 'bg-orange-100', border: 'border-l-orange-500', text: 'text-orange-900' },
-    { bg: 'bg-lime-100', border: 'border-l-lime-600', text: 'text-lime-900' },
-];
-
-const getColorByProfessional = (professionalId: string, professionals: Professional[]) => {
-    const index = professionals.findIndex(p => p.id === professionalId);
-    return SESSION_COLORS[index >= 0 ? index % SESSION_COLORS.length : 0];
-};
-
-const getStatusOverrideColor = (status: SessionStatus) => {
-    switch (status) {
-        case SessionStatus.NOSHOW:
-            return { bg: 'bg-red-100', border: 'border-l-red-500', text: 'text-red-900' };
-        case SessionStatus.COMPLETED:
-            return { bg: 'bg-gray-200', border: 'border-l-gray-400', text: 'text-gray-600' };
-        default:
-            return null;
-    }
-};
-
-const getDynamicColor = (session: Session, professionals: Professional[]) => {
-    const config = getSavedColorConfig();
-
-    if (config.mode === 'status') {
-        const found = config.statusColors[session.status];
-        if (found) return found;
-    } else if (config.mode === 'specialty') {
-        const found = config.specialtyColors[session.type];
-        if (found) return found;
-    } else if (config.mode === 'professional') {
-        const found = config.professionalColors[session.professionalId];
-        if (found) return found;
-    }
-
-    const statusColor = getStatusOverrideColor(session.status);
-    return statusColor || getColorByProfessional(session.professionalId, professionals);
-};
+const getDynamicColor = (session: Session, professionals: Professional[]) =>
+    resolveSessionColor(session, professionals);
 
 const WeekView: React.FC<WeekViewProps> = ({ currentDate, sessions, professionals, patients, unit, units, onEditSession, onDateClick, onSlotClick, onUpdateSession }) => {
     const scrollRef = useRef<HTMLDivElement>(null);

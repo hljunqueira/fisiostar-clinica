@@ -19,7 +19,7 @@ import { UnitId, Announcement, Patient, Session, Revenue } from '../types';
 import { patientsApi, sessionsApi } from '../src/services/api';
 import { revenuesApi } from '../src/services/financial-api';
 import { ConfirmModal } from './ConfirmModal';
-import { getPlanRenewalStatus, formatIsoToBr } from '../src/utils/planCalculations';
+import { getPlanRenewalStatus, formatIsoToBr, getLocalTodayIso } from '../src/utils/planCalculations';
 
 interface DashboardProps {
   currentUnit: UnitId;
@@ -66,7 +66,8 @@ const Dashboard: React.FC<DashboardProps> = ({
 
   // Calculate metrics
   const filteredSessions = sessions.filter(s => currentUnit === 'ALL' ? true : s.unitId === currentUnit);
-  const todaySessions = filteredSessions.filter(s => s.date === new Date().toISOString().split('T')[0]).length;
+  const todayIso = getLocalTodayIso();
+  const todaySessions = filteredSessions.filter(s => s.date === todayIso).length;
 
   const filteredPatients = patients.filter(p => currentUnit === 'ALL' ? true : p.unitId === currentUnit);
   const activePatients = filteredPatients.filter(p => p.status === 'Active').length;

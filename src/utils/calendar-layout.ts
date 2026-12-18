@@ -124,21 +124,10 @@ export const calculateOverlappingLayout = (
         const top = (startMin - startHour * 60) * (hourHeight / 60);
         const height = Math.max(46, durationMin * (hourHeight / 60) - 2);
 
-        let leftPercent: number;
-        let widthPercent: number;
-
-        if (isWeekView) {
-          // Na Semana: divide a coluna do dia igualmente entre as sessões simultâneas
-          leftPercent = (colIndex * 100) / totalColumns;
-          widthPercent = 100 / totalColumns;
-        } else {
-          // No Dia: layout ultra-compacto (7 colunas base ~14% cada)
-          // Elimina o espaço vazio excessivo dentro dos cards e permite 7+ atendimentos no mesmo horário
-          const maxSlots = Math.max(7, totalColumns);
-          const slotWidth = 100 / maxSlots;
-          leftPercent = colIndex * slotWidth;
-          widthPercent = slotWidth;
-        }
+        // Divide a largura total disponível igualmente entre as sessões simultâneas (estilo ZenFisio)
+        // 1 aluno = 100%, 2 = 50%, 3 = 33%, 4 = 25%, 5 = 20%...
+        const leftPercent = (colIndex * 100) / totalColumns;
+        const widthPercent = 100 / totalColumns;
 
         layoutMap.set(item.session.id, {
           session: item.session,

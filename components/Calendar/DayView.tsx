@@ -2,7 +2,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Session, SessionStatus, Professional, Patient, Unit, WeekDay } from '../../types';
 import { Clock, CheckCircle, AlertCircle, XCircle, User, GripVertical, Lock } from 'lucide-react';
-import { getSavedColorConfig, getColorStyles } from './CalendarColorModal';
+import { getColorStyles, resolveSessionColor } from './CalendarColorModal';
 import { calculateOverlappingLayout } from '../../src/utils/calendar-layout';
 
 interface DayViewProps {
@@ -31,53 +31,8 @@ const getWeekDayName = (date: Date): WeekDay => {
     return days[date.getDay()];
 };
 
-// Cores estilo ZenFisio - baseadas no profissional
-const SESSION_COLORS = [
-    { bg: 'bg-blue-100', border: 'border-l-blue-500', text: 'text-blue-900' },
-    { bg: 'bg-emerald-100', border: 'border-l-emerald-500', text: 'text-emerald-900' },
-    { bg: 'bg-amber-100', border: 'border-l-amber-500', text: 'text-amber-900' },
-    { bg: 'bg-pink-100', border: 'border-l-pink-500', text: 'text-pink-900' },
-    { bg: 'bg-purple-100', border: 'border-l-purple-500', text: 'text-purple-900' },
-    { bg: 'bg-cyan-100', border: 'border-l-cyan-500', text: 'text-cyan-900' },
-    { bg: 'bg-orange-100', border: 'border-l-orange-500', text: 'text-orange-900' },
-    { bg: 'bg-lime-100', border: 'border-l-lime-600', text: 'text-lime-900' },
-];
-
-const getColorByProfessional = (professionalId: string, professionals: Professional[]) => {
-    const index = professionals.findIndex(p => p.id === professionalId);
-    return SESSION_COLORS[index >= 0 ? index % SESSION_COLORS.length : 0];
-};
-
-const getStatusOverrideColor = (status: SessionStatus) => {
-    switch (status) {
-        case SessionStatus.NOSHOW:
-            return { bg: 'bg-red-100', border: 'border-l-red-500', text: 'text-red-900' };
-        case SessionStatus.COMPLETED:
-            return { bg: 'bg-gray-200', border: 'border-l-gray-400', text: 'text-gray-600' };
-        case SessionStatus.CANCELED:
-            return { bg: 'bg-gray-100', border: 'border-l-gray-300', text: 'text-gray-400 line-through' };
-        default:
-            return null;
-    }
-};
-
-const getDynamicColor = (session: Session, professionals: Professional[]) => {
-    const config = getSavedColorConfig();
-
-    if (config.mode === 'status') {
-        const found = config.statusColors[session.status];
-        if (found) return found;
-    } else if (config.mode === 'specialty') {
-        const found = config.specialtyColors[session.type];
-        if (found) return found;
-    } else if (config.mode === 'professional') {
-        const found = config.professionalColors[session.professionalId];
-        if (found) return found;
-    }
-
-    const statusColor = getStatusOverrideColor(session.status);
-    return statusColor || getColorByProfessional(session.professionalId, professionals);
-};
+const getDynamicColor = (session: Session, professionals: Professional[]) =>
+    resolveSessionColor(session, professionals);
 
 const DayView: React.FC<DayViewProps> = ({ date, sessions, professionals, patients, unit, units, onEditSession, onSlotClick, onUpdateSession }) => {
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -311,9 +266,9 @@ const DayView: React.FC<DayViewProps> = ({ date, sessions, professionals, patien
                                     const [sessionHour, sessionMin] = session.time.split(':').map(Number);
                                     const topOffset = layout ? layout.top : ((sessionHour - startHour) * 60 + (sessionMin / 60) * 60);
                                     const cardHeight = layout ? `${layout.height}px` : '55px';
-                                    const usableWidthRatio = 0.92;
+                                    const usableWidthRatio = 0.97;
                                     const leftStyle = layout ? `calc(${(layout.leftPercent * usableWidthRatio).toFixed(2)}% + 2px)` : '4px';
-                                    const widthStyle = layout ? `calc(${(layout.widthPercent * usableWidthRatio).toFixed(2)}% - 4px)` : 'calc(92% - 8px)';
+                                    const widthStyle = layout ? `calc(${(layout.widthPercent * usableWidthRatio).toFixed(2)}% - 4px)` : 'calc(97% - 8px)';
                                     const zIndex = layout ? layout.zIndex : 10;
                                     const isMultiCol = layout && layout.totalColumns > 1;
 
@@ -366,7 +321,7 @@ const DayView: React.FC<DayViewProps> = ({ date, sessions, professionals, patien
                                             onDragStart={(e) => handleDragStart(e, session)}
                                             onDragEnd={handleDragEnd}
                                             onClick={() => onEditSession(session)}
-                                            className={`absolute p-1 px-1.5 rounded-md border-l-[3px] text-[11px] cursor-pointer hover:z-50 hover:shadow-lg transition-all overflow-hidden border border-black/10 shadow-xs bg-white ${colorStyles.className} ${isDragging ? 'opacity-50 scale-95' : ''} ${onUpdateSession ? 'cursor-grab active:cursor-grabbing' : ''}`}
+                                            className={`absolute p-1 px-1 sm:px-1.5 rounded-md border-l-[3px] text-[11px] cursor-pointer hover:z-50 hover:shadow-lg transition-all overflow-hidden border border-black/10 shadow-xs bg-white ${colorStyles.className} ${session.status === SessionStatus.CANCELED ? 'line-through opacity-60' : ''} ${isDragging ? 'opacity-50 scale-95' : ''} ${onUpdateSession ? 'cursor-grab active:cursor-grabbing' : ''}`}
                                             style={{
                                                 top: `${topOffset + 1}px`,
                                                 height: `${layout ? Math.max(46, layout.height) : 54}px`,
@@ -377,17 +332,17 @@ const DayView: React.FC<DayViewProps> = ({ date, sessions, professionals, patien
                                             }}
                                             title={`${session.time} - Paciente: ${patient?.name || 'Sem nome'} | Profissional: ${prof?.name || 'Não informado'} - Arraste para mover`}
                                         >
-                                            <div className="flex flex-col justify-between h-full py-0.5">
-                                                <div className="flex items-center justify-between gap-1 leading-none">
-                                                    <span className="font-bold text-[11px] leading-tight text-gray-900 truncate">
+                                            <div className="flex flex-col justify-between h-full py-0.5 min-w-0">
+                                                <div className="flex items-center justify-between gap-1 leading-none min-w-0">
+                                                    <span className="font-bold text-[10px] sm:text-[11px] leading-tight text-gray-900 truncate flex-1 min-w-0">
                                                         {patient?.name || 'Paciente'}
                                                     </span>
-                                                    <span className="text-[9px] font-mono text-gray-500 font-bold shrink-0">
+                                                    <span className={`${isMultiCol ? 'hidden sm:inline' : 'inline'} text-[9px] font-mono text-gray-500 font-bold shrink-0`}>
                                                         {session.time.substring(0, 5)}
                                                     </span>
                                                 </div>
                                                 <div className="text-[9px] opacity-85 truncate font-medium text-gray-700 leading-tight">
-                                                    {session.type || 'Sessão'} {prof?.name ? `• ${prof.name}` : ''}
+                                                    {session.type || 'Sessão'}{prof?.name ? ` • ${prof.name}` : ''}
                                                 </div>
                                             </div>
                                         </div>

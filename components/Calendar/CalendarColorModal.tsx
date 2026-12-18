@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { X, Palette, Check, RefreshCw, UserCheck, Tag, Bookmark, Eye, Pipette } from 'lucide-react';
-import { SessionStatus, Professional } from '../../types';
+import { Session, SessionStatus, Professional } from '../../types';
 import { specialtiesApi } from '../../src/services/api';
 import toast from 'react-hot-toast';
 
@@ -108,6 +108,53 @@ export const getSavedColorConfig = (): ColorConfig => {
     return DEFAULT_COLOR_CONFIG;
 };
 
+const hashString = (str: string): number => {
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) {
+        hash = ((hash << 5) - hash) + str.charCodeAt(i);
+        hash |= 0;
+    }
+    return Math.abs(hash);
+};
+
+export const resolveSessionColor = (
+    session: Pick<Session, 'status' | 'type' | 'professionalId'>,
+    professionals: Professional[],
+    configOverride?: ColorConfig
+): ColorEntry => {
+    const config = configOverride || getSavedColorConfig();
+
+    if (config.mode === 'status') {
+        const found = config.statusColors?.[session.status];
+        if (found) return found;
+    }
+
+    if (session.status === SessionStatus.CANCELED) {
+        return { bg: 'bg-gray-100', border: 'border-l-gray-400', text: 'text-gray-400 line-through', hex: '#9CA3AF' };
+    }
+    if (session.status === SessionStatus.NOSHOW) {
+        return { bg: 'bg-red-50', border: 'border-l-red-500', text: 'text-red-900', hex: '#EF4444' };
+    }
+
+    if (config.mode === 'specialty') {
+        const found = config.specialtyColors?.[session.type];
+        if (found) return found;
+    }
+
+    if (config.mode === 'professional') {
+        const custom = config.professionalColors?.[session.professionalId];
+        if (custom) return custom;
+    }
+
+    const prof = professionals.find(p => p.id === session.professionalId);
+    if (prof?.color && /^#[0-9a-fA-F]{6}$/.test(prof.color.trim())) {
+        return { bg: '', border: '', text: 'text-slate-900', hex: prof.color.trim() };
+    }
+
+    const preset = PRESET_SWATCHES[hashString(session.professionalId || 'default') % PRESET_SWATCHES.length];
+    return { bg: preset.bg, border: preset.border, text: preset.text, hex: preset.hex };
+};
+
 interface CalendarColorModalProps {
     isOpen: boolean;
     onClose: () => void;
@@ -144,12 +191,16 @@ export const CalendarColorModal: React.FC<CalendarColorModalProps> = ({
         if (isOpen) {
             const current = getSavedColorConfig();
 
-            // Auto-populate professional default colors if not defined
+            // Auto-populate professional default colors using DB prof.color first
             const updatedProfColors = { ...current.professionalColors };
             professionals.forEach((p, idx) => {
                 if (!updatedProfColors[p.id]) {
-                    const preset = PRESET_SWATCHES[idx % PRESET_SWATCHES.length];
-                    updatedProfColors[p.id] = { bg: preset.bg, border: preset.border, text: preset.text, hex: preset.hex };
+                    if (p.color && /^#[0-9a-fA-F]{6}$/.test(p.color.trim())) {
+                        updatedProfColors[p.id] = { bg: '', border: '', text: 'text-slate-900', hex: p.color.trim() };
+                    } else {
+                        const preset = PRESET_SWATCHES[idx % PRESET_SWATCHES.length];
+                        updatedProfColors[p.id] = { bg: preset.bg, border: preset.border, text: preset.text, hex: preset.hex };
+                    }
                 }
             });
 
@@ -165,7 +216,8 @@ export const CalendarColorModal: React.FC<CalendarColorModalProps> = ({
     const handleSave = () => {
         try {
             localStorage.setItem('calendar_color_config', JSON.stringify(config));
-            onSaveConfig(config);
+            onSaveConfig?.(config);
+            onSave?.(config);
             toast.success('Cores personalizadas salvas!');
             onClose();
         } catch (e) {

@@ -625,6 +625,7 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
     }
 
     return (
+        <>
         <div className="space-y-6 pb-12 animate-fade-in">
             {/* Header Unificado */}
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs">
@@ -2102,7 +2103,8 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                                                             TED: 'Transf. / TED',
                                                             BOLETO: 'Boleto',
                                                             CONVENIO: 'Convênio',
-                                                            CHEQUE: 'Cheque'
+                                                            CHEQUE: 'Cheque',
+                                                            MISTO: 'Misto'
                                                         }[pmKey] || rev.paymentMethod;
 
                                                         return (
@@ -2256,6 +2258,7 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                     <Professionals currentUnit={selectedUnit} />
                 </div>
             )}
+        </div>
 
             {/* MODAL: AUDITORIA & CONFERÊNCIA DETALHADA DE SESSÕES */}
             {showAuditModal && auditingProf && (
@@ -2536,7 +2539,7 @@ export const Financial: React.FC<FinancialProps> = ({ currentUnit: propUnit, cur
                 onConfirm={confirmModal.onConfirm}
                 onClose={closeConfirmModal}
             />
-        </div>
+        </>
     );
 };
 
@@ -2570,7 +2573,7 @@ interface SessionAuditModalProps {
     onExportReport?: (profId?: string) => void;
 }
 
-type PaymentMethodType = 'PIX' | 'Boleto' | 'Dinheiro' | 'Débito' | 'Crédito' | 'SumUp';
+type PaymentMethodType = 'PIX' | 'Boleto' | 'Dinheiro' | 'Débito' | 'Crédito' | 'Misto' | 'SumUp';
 
 interface SessionOverride {
     price?: number;
@@ -2588,8 +2591,20 @@ const PAYMENT_METHODS: { id: PaymentMethodType; label: string; defaultFee: numbe
     { id: 'Dinheiro', label: 'Dinheiro', defaultFee: 0 },
     { id: 'Débito', label: 'Cartão de Débito', defaultFee: 0 },
     { id: 'Crédito', label: 'Cartão de Crédito', defaultFee: 0 },
+    { id: 'Misto', label: 'Misto', defaultFee: 0 },
     { id: 'SumUp', label: 'Maquininha / Outro', defaultFee: 0 },
 ];
+
+const normalizeAuditPaymentMethod = (raw?: string | null): PaymentMethodType => {
+    const k = String(raw || '').trim().toLowerCase();
+    if (k === 'misto') return 'Misto';
+    if (k === 'dinheiro' || k === 'cash') return 'Dinheiro';
+    if (k === 'boleto') return 'Boleto';
+    if (k === 'cartao_debito' || k === 'debito' || k === 'débito' || k === 'debit_card') return 'Débito';
+    if (k === 'cartao_credito' || k === 'credito' || k === 'crédito' || k === 'credit_card') return 'Crédito';
+    if (k === 'sumup') return 'SumUp';
+    return 'PIX';
+};
 
 const getDefaultCardFeeRate = (_method?: string): number => 0;
 
@@ -3155,7 +3170,7 @@ const AuditEditSessionModal: React.FC<AuditEditSessionModalProps> = ({
                                                 <PlanTemplateCombobox
                                                     templates={planTemplates}
                                                     value={newPkgTemplate}
-                                                    placeholder="Buscar modelo por nome ou valor (ex.: 190)..."
+                                                    placeholder="Buscar modelo por nome ou valor..."
                                                     onSelect={(tmplId, tmpl) => {
                                                         setNewPkgTemplate(tmplId);
                                                         if (tmpl) {
@@ -3431,6 +3446,10 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             toast.error('O pacote deve ter pelo menos 1 sessão.');
             return;
         }
+        if (!editPatientPlanModal.professionalId) {
+            toast.error('Selecione o profissional responsável pelo plano.');
+            return;
+        }
 
         setEditPatientPlanModal(prev => prev ? { ...prev, saving: true } : null);
         try {
@@ -3539,11 +3558,24 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
             try {
                 const data = await patientPlansApi.getAll();
                 const mapRow = (p: any, linkSource: 'direct' | 'agenda' | 'unassigned'): PaymentAuditPackage => {
-                    const price = Number(p.total_paid || 0);
-                    const method = (p.payment_method as PaymentMethodType) || 'PIX';
+                    const contractTotal = Number(p.total_paid || 0);
+                    const isPartial = p.payment_status === 'partial';
+                    const receivedAmount = isPartial
+                        ? Number(p.amount_paid ?? 0)
+                        : contractTotal;
+                    const history: any[] = Array.isArray(p.payment_history) ? p.payment_history : [];
+                    const distinctMethods = Array.from(new Set(history.map(h => String(h.paymentMethod || '').toLowerCase()).filter(Boolean)));
+                    const method: PaymentMethodType = distinctMethods.length > 1 || String(p.payment_method || '').toLowerCase() === 'misto'
+                        ? 'Misto'
+                        : normalizeAuditPaymentMethod(p.payment_method);
+                    const paymentBreakdown = history.length > 1
+                        ? history
+                            .map(h => `${normalizeAuditPaymentMethod(h.paymentMethod)} R$ ${Number(h.amount || 0).toFixed(2)}`)
+                            .join(' + ')
+                        : undefined;
                     const feeRate = getDefaultCardFeeRate(method);
-                    const feeAmount = (price * feeRate) / 100;
-                    const net = Math.max(0, price - feeAmount);
+                    const feeAmount = (receivedAmount * feeRate) / 100;
+                    const net = Math.max(0, receivedAmount - feeAmount);
                     return {
                         packageId: p.id,
                         patientId: p.patient_id,
@@ -3551,7 +3583,10 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                         packageName: p.name || 'Pacote de Sessões',
                         totalSessions: Number(p.total_sessions || 0),
                         paymentDate: normalizeDateIso(p.payment_date),
-                        price,
+                        price: receivedAmount,
+                        contractTotal,
+                        isPartial,
+                        paymentBreakdown,
                         paymentMethod: method,
                         cardFeeRate: feeRate,
                         cardFeeAmount: feeAmount,
@@ -3566,9 +3601,12 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                 const unassignedList: PaymentAuditPackage[] = [];
 
                 (data || []).forEach((p: any) => {
-                    // Exigir pagamento real (pago, valor > 0, data válida dentro do período, sem 'Particular / Avulso' vazio)
-                    if (p.payment_status !== 'paid') return;
-                    if (Number(p.total_paid || 0) <= 0) return;
+                    // Aceita pagamentos integrais (paid) e parciais com valor já recebido (partial + amount_paid > 0)
+                    if (p.payment_status !== 'paid' && p.payment_status !== 'partial') return;
+                    const effectiveReceived = p.payment_status === 'partial'
+                        ? Number(p.amount_paid ?? 0)
+                        : Number(p.total_paid || 0);
+                    if (effectiveReceived <= 0) return;
                     if (isDummyParticularPlan(p)) return;
 
                     const payDate = normalizeDateIso(p.payment_date);
@@ -4464,7 +4502,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
     }
 
     return (
-        <div className="fixed inset-0 z-50 bg-slate-50 flex flex-col h-screen w-screen overflow-hidden animate-fade-in">
+        <div className="fixed inset-0 z-50 m-0 bg-slate-50 flex flex-col h-dvh w-screen overflow-hidden animate-fade-in">
             <div className="relative z-0 bg-slate-50 flex flex-col h-full w-full overflow-hidden">
                 {/* Top Bar / Cabeçalho Limpo e Profissional */}
                 <div className="px-6 py-3 bg-white border-b border-slate-200 flex items-center justify-between shrink-0 flex-wrap gap-3 shadow-2xs">
@@ -4613,7 +4651,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                 </div>
 
                 {/* Conteúdo com Scroll */}
-                <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+                <div className="flex-1 min-h-0 overflow-y-auto px-4 pt-4 pb-10 sm:px-6 sm:pt-6 sm:pb-12 space-y-4">
                     {/* ABA 0: VISÃO PLANILHA (CLIENTES & PACOTES) - PADRÃO */}
                     {activeAuditTab === 'clients' && (
                         <FinancialClientGrouping
@@ -4778,11 +4816,19 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
 
                                                             {/* Pacote / Qtd Sessões */}
                                                             <td className="py-2 px-3 text-gray-700 whitespace-nowrap">
-                                                                <div className="flex items-center gap-1.5">
+                                                                <div className="flex items-center gap-1.5 flex-wrap">
                                                                     <span className="font-bold text-gray-800 text-xs">{pkg.packageName}</span>
                                                                     <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 font-extrabold text-[10px] border border-purple-200">
                                                                         {pkg.totalSessions}S
                                                                     </span>
+                                                                    {pkg.isPartial && (
+                                                                        <span
+                                                                            className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 font-bold text-[10px] border border-amber-200"
+                                                                            title={pkg.contractTotal ? `Valor total do pacote: R$ ${pkg.contractTotal.toFixed(2)}` : undefined}
+                                                                        >
+                                                                            Parcial{pkg.contractTotal ? ` / R$ ${pkg.contractTotal.toFixed(2)}` : ''}
+                                                                        </span>
+                                                                    )}
                                                                 </div>
                                                             </td>
 
@@ -4825,6 +4871,11 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                                                                         </option>
                                                                     ))}
                                                                 </select>
+                                                                {pkg.paymentBreakdown && (
+                                                                    <span className="block text-[10px] text-blue-700 font-medium mt-0.5" title={pkg.paymentBreakdown}>
+                                                                        {pkg.paymentBreakdown}
+                                                                    </span>
+                                                                )}
                                                             </td>
 
                                                             {/* Taxa da Maquininha */}
@@ -5684,7 +5735,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                                     templates={planTemplates}
                                     value={newPkgTemplate}
                                     unitId={selectedUnit !== 'ALL' ? selectedUnit : undefined}
-                                    placeholder="Buscar por nome ou valor (ex.: 190, natacao 190)..."
+                                    placeholder="Buscar por nome ou valor..."
                                     onSelect={(tId, t) => {
                                         setNewPkgTemplate(tId);
                                         if (t) {
@@ -5942,7 +5993,7 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                                         templates={planTemplates}
                                         unitId={editPatientPlanModal.patientUnitId}
                                         resetAfterSelect
-                                        placeholder="Buscar por nome ou valor (ex.: 190, pilates 320)..."
+                                        placeholder="Buscar por nome ou valor..."
                                         onSelect={(_id, tmpl) => {
                                             if (!tmpl) return;
                                             setEditPatientPlanModal(prev => prev ? {
@@ -6073,13 +6124,14 @@ const SessionAuditModal: React.FC<SessionAuditModalProps> = ({
                                     </select>
                                 </div>
                                 <div>
-                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Profissional Responsável</label>
+                                    <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Profissional Responsável *</label>
                                     <select
+                                        required
                                         value={editPatientPlanModal.professionalId}
                                         onChange={(e) => setEditPatientPlanModal(prev => prev ? { ...prev, professionalId: e.target.value } : null)}
                                         className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                                     >
-                                        <option value="">Opcional...</option>
+                                        <option value="">Selecione o profissional...</option>
                                         {clinicalProfessionals.map(p => (
                                             <option key={p.id} value={p.id}>{p.name}</option>
                                         ))}

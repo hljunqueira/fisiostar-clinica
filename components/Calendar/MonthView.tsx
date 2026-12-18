@@ -2,6 +2,7 @@
 import React, { useState } from 'react';
 import { Session, SessionStatus, Professional, Patient, Unit } from '../../types';
 import { GripVertical } from 'lucide-react';
+import { getColorStyles, resolveSessionColor } from './CalendarColorModal';
 
 interface MonthViewProps {
     currentDate: Date;
@@ -20,21 +21,6 @@ const formatDateYMD = (date: Date): string => {
     const month = (date.getMonth() + 1).toString().padStart(2, '0');
     const day = date.getDate().toString().padStart(2, '0');
     return `${year}-${month}-${day}`;
-};
-
-// Cores por profissional
-const SESSION_COLORS = [
-    { bg: 'bg-blue-100', border: 'border-blue-400', text: 'text-blue-900' },
-    { bg: 'bg-emerald-100', border: 'border-emerald-400', text: 'text-emerald-900' },
-    { bg: 'bg-amber-100', border: 'border-amber-400', text: 'text-amber-900' },
-    { bg: 'bg-pink-100', border: 'border-pink-400', text: 'text-pink-900' },
-    { bg: 'bg-purple-100', border: 'border-purple-400', text: 'text-purple-900' },
-    { bg: 'bg-cyan-100', border: 'border-cyan-400', text: 'text-cyan-900' },
-];
-
-const getColorByProfessional = (professionalId: string, professionals: Professional[]) => {
-    const index = professionals.findIndex(p => p.id === professionalId);
-    return SESSION_COLORS[index % SESSION_COLORS.length];
 };
 
 const MonthView: React.FC<MonthViewProps> = ({ currentDate, sessions, professionals, patients, onEditSession, onDateClick, onUpdateSession }) => {
@@ -159,7 +145,8 @@ const MonthView: React.FC<MonthViewProps> = ({ currentDate, sessions, profession
                             <div className="space-y-0.5 overflow-hidden">
                                 {daySessions.slice(0, 3).map(session => {
                                     const patient = patients.find(p => p.id === session.patientId);
-                                    const color = getColorByProfessional(session.professionalId, professionals);
+                                    const colorObj = resolveSessionColor(session, professionals);
+                                    const colorStyles = getColorStyles(colorObj);
                                     const isDragging = draggingSession?.id === session.id;
 
                                     return (
@@ -169,7 +156,8 @@ const MonthView: React.FC<MonthViewProps> = ({ currentDate, sessions, profession
                                             onDragStart={(e) => handleDragStart(e, session)}
                                             onDragEnd={handleDragEnd}
                                             onClick={(e) => { e.stopPropagation(); onEditSession(session); }}
-                                            className={`text-[9px] px-1 py-0.5 rounded truncate cursor-pointer hover:opacity-80 flex items-center gap-0.5 ${color.bg} ${color.text} ${isDragging ? 'opacity-50' : ''} ${onUpdateSession ? 'cursor-grab active:cursor-grabbing' : ''}`}
+                                            className={`text-[9px] px-1 py-0.5 rounded truncate cursor-pointer hover:opacity-80 flex items-center gap-0.5 ${colorStyles.className} ${session.status === SessionStatus.CANCELED ? 'line-through opacity-60' : ''} ${isDragging ? 'opacity-50' : ''} ${onUpdateSession ? 'cursor-grab active:cursor-grabbing' : ''}`}
+                                            style={colorStyles.style}
                                             title={`${session.time} - ${patient?.name} - Arraste para mover`}
                                         >
                                             {onUpdateSession && <GripVertical className="w-2 h-2 opacity-50 shrink-0" />}
